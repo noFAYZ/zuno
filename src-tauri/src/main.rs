@@ -23,18 +23,16 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     {
-        // Niri requires explicit sync to be suppressed on NVIDIA to prevent missing-acquire-point
-        // buffer stalls and hover-only partial damage repaints.
-        let is_niri = std::env::var_os("NIRI_SOCKET").is_some()
-            || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("niri"));
-        let disable_dmabuf = std::env::args().any(|arg| arg == "--disable-dmabuf-renderer");
-        let disable_nv_sync = std::env::args().any(|arg| arg == "--disable-nv-explicit-sync")
-            || (is_niri
-                && webkit2gtk_nvidia_quirk::is_primary_gpu_nvidia()
-                && std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none());
+        // Widen explicit sync suppression to all non-Hyprland Wayland sessions on NVIDIA (#140, #280210).
+        // Disabling explicit sync avoids Error 71 while keeping DMA-BUF hardware acceleration active.
+        let is_hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+        let is_wayland = webkit2gtk_nvidia_quirk::is_wayland_session();
+
+        let disable_nv_sync = is_wayland
+            && !is_hyprland
+            && webkit2gtk_nvidia_quirk::is_primary_gpu_nvidia();
 
         let options = webkit2gtk_nvidia_quirk::ApplyWorkaroundOptions::default()
-            .force_disable_dmabuf(disable_dmabuf)
             .force_disable_nv_explicit_sync(disable_nv_sync);
         webkit2gtk_nvidia_quirk::apply_workaround_with_options(options);
     }

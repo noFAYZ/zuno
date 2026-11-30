@@ -161,17 +161,16 @@ gst-inspect-1.0 | grep -E 'avdec_aac|avdec_h264'
 A WebKitGTK rendering problem on Linux systems with the proprietary Nvidia driver.
 Zuno uses `webkit2gtk-nvidia-quirk` to detect Nvidia hardware and apply the appropriate workaround
 for your session:
+- **Wayland (GNOME, KDE Plasma, Niri, Sway, etc.)**: Disables explicit sync (`__NV_DISABLE_EXPLICIT_SYNC=1`) to avoid missing acquire-point protocol crashes (Error 71, WebKit Bug #280210) while preserving smooth DMA-BUF hardware acceleration.
 - **X11 or Hyprland**: Disables the DMA-BUF renderer (`WEBKIT_DISABLE_DMABUF_RENDERER=1`) to prevent blank windows and protocol crashes.
-- **Wayland (strict-sync compositors like KWin, or Niri)**: Disables explicit sync (`__NV_DISABLE_EXPLICIT_SYNC=1`) to avoid missing acquire-point protocol crashes (WebKit Bug #280210) while preserving smooth DMA-BUF hardware acceleration.
-- **Wayland (with egl-wayland2)**: Runs without workarounds for maximum performance where supported.
 
 If any WebKit rendering or Nvidia sync variable is set in your environment, existing configuration
 is left untouched. To manually specify a workaround from a terminal:
 
 ```bash
-zuno --disable-nv-explicit-sync             # Wayland (KWin, Mutter, Niri, Sway)
-zuno --disable-dmabuf-renderer              # X11 or Hyprland
-GDK_BACKEND=x11 zuno                        # Force XWayland fallback
+__NV_DISABLE_EXPLICIT_SYNC=1 zuno          # Wayland
+WEBKIT_DISABLE_DMABUF_RENDERER=1 zuno      # X11 or Hyprland
+GDK_BACKEND=x11 zuno                       # Force XWayland fallback
 ```
 
 When diagnosing rendering issues or filing a bug report, launch with diagnostic logging:
@@ -179,13 +178,16 @@ When diagnosing rendering issues or filing a bug report, launch with diagnostic 
 WEBKIT2GTK_NVIDIA_QUIRK_VERBOSE=2 zuno
 ```
 
-Launching from an app menu instead? Add the CLI flag to the `Exec` line of
+Launching from an app menu instead? Add the variable to the `Exec` line of
 `zuno.desktop` (typically `/usr/share/applications/zuno.desktop`, or
 `~/.local/share/applications/zuno.desktop` for a user install):
 
 ```ini
-Exec=zuno --disable-nv-explicit-sync        # Wayland
-# Exec=zuno --disable-dmabuf-renderer       # X11 or Hyprland
+# Under Wayland (GNOME, KDE, Niri, Sway) if needed:
+Exec=env __NV_DISABLE_EXPLICIT_SYNC=1 zuno
+
+# Under X11 or Hyprland if needed:
+# Exec=env WEBKIT_DISABLE_DMABUF_RENDERER=1 zuno
 ```
 
 </details>
