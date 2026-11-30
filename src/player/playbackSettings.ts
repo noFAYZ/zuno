@@ -22,6 +22,13 @@ export interface PlaybackSettings {
    * load. On by default: it removes a gap without altering how anything sounds.
    */
   gaplessEnabled?: boolean;
+  /** Speed and pitch locked to one track, by track id (#215). Absent means the global values. */
+  trackOverrides?: Record<string, TrackSpeed>;
+}
+
+export interface TrackSpeed {
+  rate: number;
+  pitch: number;
 }
 
 function isPlaybackSettings(value: unknown): value is PlaybackSettings {
@@ -54,6 +61,7 @@ export function savePlaybackSettings(settings: PlaybackSettings): void {
     pitchSemitones: Math.min(12, Math.max(-12, Math.round(settings.pitchSemitones ?? 0))),
     crossfadeSec: Math.min(MAX_CROSSFADE_SEC, Math.max(0, settings.crossfadeSec ?? 0)),
     gaplessEnabled: settings.gaplessEnabled ?? true,
+    trackOverrides: settings.trackOverrides ?? {},
   };
 
   try {

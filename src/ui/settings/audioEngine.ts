@@ -29,7 +29,8 @@ import {
  * streamed track and plays it on the IFrame deck instead, costing that one track a subframe.
  * `iframe` stays selectable for anyone who wants Google's player for everything.
  */
-export type AudioEngineMode = "iframe" | "native" | "rust";
+// ponytail: `native` is retired; a stored "native" fails validation and reads back as the default.
+export type AudioEngineMode = "iframe" | "rust";
 
 const STORAGE_KEY = "audio-engine-mode";
 /** Exported so `AudioEngine` can free its decks the moment the mode stops being `iframe`. */
@@ -52,15 +53,10 @@ export const AUDIO_ENGINE_MODES: ReadonlyArray<{
     label: "YouTube player",
     hint: "Google's own player for everything. Runs a hidden youtube.com frame, ~90 MB.",
   },
-  {
-    value: "native",
-    label: "Native audio",
-    hint: "Plays through the webview. Keeps a second copy of each track in memory, no gapless.",
-  },
 ];
 
 function isAudioEngineMode(value: unknown): value is AudioEngineMode {
-  return value === "iframe" || value === "native" || value === "rust";
+  return value === "iframe" || value === "rust";
 }
 
 /*

@@ -1780,14 +1780,41 @@ fn youtube_cookie_keyring_entry() -> Result<keyring::Entry, CommandError> {
     })
 }
 
-fn youtube_cookie_chunk_entry(index: usize) -> Result<keyring::Entry, CommandError> {
-    keyring::Entry::new(
-        KEYRING_SERVICE,
-        &format!("{YOUTUBE_COOKIE_KEYRING_USER}-{index}"),
-    )
-    .map_err(|error| CommandError {
+/// The second chunk set. Saves alternate between it and the original unnamed set (#216).
+const YOUTUBE_COOKIE_ALT_SET: &str = "b";
+
+fn youtube_cookie_chunk_entry(set: &str, index: usize) -> Result<keyring::Entry, CommandError> {
+    let user = if set.is_empty() {
+        format!("{YOUTUBE_COOKIE_KEYRING_USER}-{index}")
+    } else {
+        format!("{YOUTUBE_COOKIE_KEYRING_USER}-{set}-{index}")
+    };
+    keyring::Entry::new(KEYRING_SERVICE, &user).map_err(|error| CommandError {
         message: format!("credential store unavailable: {error}"),
     })
+}
+
+/// `chunks:N` points at the unnamed set, `chunks:N:b` at the alternate one.
+fn parse_cookie_manifest(manifest: &str) -> Option<(usize, &str)> {
+    let rest = manifest.strip_prefix("chunks:")?;
+    let (count, set) = rest.split_once(':').unwrap_or((rest, ""));
+    Some((count.parse().ok()?, set))
+}
+
+fn delete_youtube_cookie_chunk_set(set: &str) -> Result<(), CommandError> {
+    for index in 0..YOUTUBE_COOKIE_MAX_CHUNKS {
+        // Chunks are contiguous, so stop at the first gap; sweeping every slot floods D-Bus (#144).
+        match youtube_cookie_chunk_entry(set, index)?.delete_credential() {
+            Ok(()) => {}
+            Err(keyring::Error::NoEntry) => break,
+            Err(error) => {
+                return Err(CommandError {
+                    message: format!("YouTube Music session chunk {index} delete failed: {error}"),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn save_youtube_music_cookie_entries(cookie: &str) -> Result<(), CommandError> {
@@ -1808,19 +1835,35 @@ fn save_youtube_music_cookie_entries(cookie: &str) -> Result<(), CommandError> {
         chunks.len(),
         cookie.len()
     );
-    delete_youtube_music_cookie_entries()?;
+    // Writes the set the manifest isn't pointing at, then flips the manifest. It used to delete
+    // first, so quitting mid-save (rotations save often) left no session at all (#216).
+    let current = youtube_cookie_keyring_entry()?
+        .get_password()
+        .ok()
+        .and_then(|manifest| parse_cookie_manifest(&manifest).map(|(_, set)| set.to_string()))
+        .unwrap_or_default();
+    let next = if current == YOUTUBE_COOKIE_ALT_SET { "" } else { YOUTUBE_COOKIE_ALT_SET };
+    delete_youtube_cookie_chunk_set(next)?;
     for (index, chunk) in chunks.iter().enumerate() {
-        youtube_cookie_chunk_entry(index)?
+        youtube_cookie_chunk_entry(next, index)?
             .set_password(chunk)
             .map_err(|error| CommandError {
                 message: format!("YouTube Music session chunk {index} save failed: {error}"),
             })?;
     }
+    let manifest = if next.is_empty() {
+        format!("chunks:{}", chunks.len())
+    } else {
+        format!("chunks:{}:{next}", chunks.len())
+    };
     youtube_cookie_keyring_entry()?
-        .set_password(&format!("chunks:{}", chunks.len()))
+        .set_password(&manifest)
         .map_err(|error| CommandError {
             message: format!("YouTube Music session manifest save failed: {error}"),
         })?;
+    if let Err(error) = delete_youtube_cookie_chunk_set(&current) {
+        eprintln!("[internal][tauri][warn] stale session chunks left behind: {}", error.message);
+    }
     Ok(())
 }
 
@@ -1992,6 +2035,8 @@ fn discard_dpapi_session(path: &Path, reason: &str) -> Result<Option<String>, Co
     Ok(None)
 }
 
+// Only the macOS migration to the encrypted file clears the keyring copy now.
+#[cfg(target_os = "macos")]
 fn delete_youtube_music_cookie_entries() -> Result<(), CommandError> {
     match youtube_cookie_keyring_entry()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
@@ -2002,19 +2047,8 @@ fn delete_youtube_music_cookie_entries() -> Result<(), CommandError> {
         }
     }
 
-    for index in 0..YOUTUBE_COOKIE_MAX_CHUNKS {
-        // Chunks are contiguous, so stop at the first gap; sweeping every slot floods D-Bus (#144).
-        match youtube_cookie_chunk_entry(index)?.delete_credential() {
-            Ok(()) => {}
-            Err(keyring::Error::NoEntry) => break,
-            Err(error) => {
-                return Err(CommandError {
-                    message: format!("YouTube Music session chunk {index} delete failed: {error}"),
-                });
-            }
-        }
-    }
-    Ok(())
+    delete_youtube_cookie_chunk_set("")?;
+    delete_youtube_cookie_chunk_set(YOUTUBE_COOKIE_ALT_SET)
 }
 
 /// Clears the OAuth credential left behind by the version of the app that used one.
@@ -2038,12 +2072,9 @@ fn delete_legacy_youtube_credentials() {
 fn load_youtube_music_cookie_entries() -> Result<Option<String>, CommandError> {
     match youtube_cookie_keyring_entry()?.get_password() {
         Ok(manifest) if manifest.starts_with("chunks:") => {
-            let chunk_count = manifest
-                .trim_start_matches("chunks:")
-                .parse::<usize>()
-                .map_err(|error| CommandError {
-                    message: format!("invalid YouTube Music session manifest: {error}"),
-                })?;
+            let (chunk_count, set) = parse_cookie_manifest(&manifest).ok_or_else(|| CommandError {
+                message: "invalid YouTube Music session manifest".to_string(),
+            })?;
             if chunk_count == 0 || chunk_count > YOUTUBE_COOKIE_MAX_CHUNKS {
                 return Err(CommandError {
                     message: "invalid YouTube Music session chunk count.".to_string(),
@@ -2052,7 +2083,7 @@ fn load_youtube_music_cookie_entries() -> Result<Option<String>, CommandError> {
 
             let mut cookie = String::new();
             for index in 0..chunk_count {
-                let chunk = youtube_cookie_chunk_entry(index)?
+                let chunk = youtube_cookie_chunk_entry(set, index)?
                     .get_password()
                     .map_err(|error| CommandError {
                         message: format!(
@@ -5271,6 +5302,15 @@ mod tests {
      * the one that already worked when every WebM track was failing, so it is the one that must
      * not start being routed to libopus.
      */
+    #[test]
+    fn cookie_manifest_names_its_chunk_set() {
+        use super::parse_cookie_manifest;
+        assert_eq!(parse_cookie_manifest("chunks:3"), Some((3, "")));
+        assert_eq!(parse_cookie_manifest("chunks:5:b"), Some((5, "b")));
+        assert_eq!(parse_cookie_manifest("chunks:x"), None);
+        assert_eq!(parse_cookie_manifest("SID=legacy"), None);
+    }
+
     #[test]
     fn opus_routing_follows_the_declared_codec() {
         use super::opus_source::is_opus;

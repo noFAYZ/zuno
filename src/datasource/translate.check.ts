@@ -17,7 +17,17 @@ function equal(actual: unknown, expected: unknown, message: string): void {
   check(actual === expected, `${message}: expected ${String(expected)}, got ${String(actual)}`);
 }
 
-const { alignChunk, chunkLines, parseTranslateResponse } = await import("./translate");
+const { alignChunk, chunkLines, parseRomanization, parseTranslateResponse } = await import("./translate");
+
+/* Romanization (#219): split back on the separator, blank lines that were already Latin. */
+
+const romanized = parseRomanization(
+  [[[null, null, null, "Kon'nichiwa sekai ¶ I love you ¶ yoru ni kakeru"]], null, "ja"],
+  ["こんにちは世界", "I love you", "夜に駆ける"],
+);
+equal(romanized?.join("|"), "Kon'nichiwa sekai||yoru ni kakeru", "romanized lines align, Latin ones blank");
+equal(parseRomanization([[[null, null, null, "a ¶ b"]]], ["x"]), null, "a count mismatch is a miss");
+equal(parseRomanization([null, null, "en"], ["x"]), null, "an empty response is a miss");
 
 /* Chunking: a line must never be split across two requests, or it cannot be realigned. */
 

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import { SpinnerSteps } from "@/components/motion/loader";
-import { ArrowLeftIcon, DownloadIcon } from "@/ui/icons";
+import { ArrowLeftIcon, DownloadIcon, PlayIcon, ShuffleIcon } from "@/ui/icons";
+import { playDownloads } from "../downloadsPlayback";
 import type {
   Album,
   Artist,
@@ -198,27 +199,49 @@ export function BrowsePage({
                   : ""}
 
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  if (confirmRemoveAll) {
-                    void removeAllDownloads();
-                    setConfirmRemoveAll(false);
-                    return;
-                  }
-                  setConfirmRemoveAll(true);
-                }}
-                onBlur={() => setConfirmRemoveAll(false)}
-                className={cn(
-                  "shrink-0 rounded-full px-3.5 py-2 text-sm font-medium transition-colors",
-                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  confirmRemoveAll
-                    ? "bg-destructive/10 text-destructive"
-                    : "bg-card text-muted-foreground hover:text-foreground",
+              <div className="flex shrink-0 gap-2">
+                {downloads.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void playDownloads(false)}
+                      className="flex items-center gap-1.5 rounded-full bg-primary px-3.5 py-2 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <PlayIcon size={16} aria-hidden="true" />
+                      Play all
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void playDownloads(true)}
+                      className="flex items-center gap-1.5 rounded-full bg-card px-3.5 py-2 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <ShuffleIcon size={16} aria-hidden="true" />
+                      Shuffle
+                    </button>
+                  </>
                 )}
-              >
-                {confirmRemoveAll ? "Click again to remove all" : "Remove all"}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (confirmRemoveAll) {
+                      void removeAllDownloads();
+                      setConfirmRemoveAll(false);
+                      return;
+                    }
+                    setConfirmRemoveAll(true);
+                  }}
+                  onBlur={() => setConfirmRemoveAll(false)}
+                  className={cn(
+                    "shrink-0 rounded-full px-3.5 py-2 text-sm font-medium transition-colors",
+                    "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    confirmRemoveAll
+                      ? "bg-destructive/10 text-destructive"
+                      : "bg-card text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {confirmRemoveAll ? "Click again to remove all" : "Remove all"}
+                </button>
+              </div>
             </div>
 
             {inFlight.length > 0 && (

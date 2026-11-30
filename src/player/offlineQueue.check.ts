@@ -9,6 +9,8 @@ const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
 let releaseSave: () => void = () => {};
 let saveGate = Promise.resolve();
 let failNextSave: unknown = null;
+/** The store retries a failure once on its own, so a failure has to be thrown twice to stick. */
+let failuresLeft = 0;
 
 // The store's only way out is `invoke`; everything else here is somewhere for its reads to land.
 Object.assign(globalThis, {
@@ -29,7 +31,8 @@ Object.assign(globalThis, {
         await saveGate;
         if (failNextSave) {
           const error = failNextSave;
-          failNextSave = null;
+          failuresLeft = failuresLeft > 0 ? failuresLeft - 1 : 1;
+          if (failuresLeft === 0) failNextSave = null;
           throw error;
         }
         return 1_000;
@@ -96,6 +99,13 @@ check(
   "the landed file is deleted",
 );
 equal(offline.getOfflineStatus("c"), "absent", "and never becomes a download");
+
+// One failure on its own is retried, not reported (#216).
+failNextSave = { message: "HTTP 403" };
+failuresLeft = 1;
+offline.queueDownload(track("e"));
+await settle();
+equal(offline.getOfflineStatus("e"), "ready", "a single failure is retried automatically");
 
 // Asked for again before it lands: kept after all.
 hold();

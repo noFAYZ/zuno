@@ -118,7 +118,7 @@ import {
   useKeyboardShortcuts,
   type KeyboardShortcutAction,
 } from "./settings/keyboardShortcuts";
-import { useLastFmScrobblingEnabled } from "./settings/lastfm";
+import { useLastFmHidden, useLastFmScrobblingEnabled } from "./settings/lastfm";
 import { persistMainWindowGeometry } from "./settings/mainWindowGeometry";
 import { hydratePlaybackSettings } from "../player/playbackSettings";
 const restoredSession = loadAppSession();
@@ -312,7 +312,8 @@ export default function App() {
   const miniPlayerEnabled = useMiniPlayerEnabled();
   const miniPlayerWindowLive = useMiniPlayerWindowLive();
   const keyboardShortcuts = useKeyboardShortcuts();
-  const lastFmScrobblingEnabled = useLastFmScrobblingEnabled();
+  const lastFmHidden = useLastFmHidden();
+  const lastFmScrobblingEnabled = useLastFmScrobblingEnabled() && !lastFmHidden;
   // The stylesheet kills CSS animation via !important; this is the JS half. Motion writes
   // inline styles, so no stylesheet can reach it — and its own `useReducedMotion` reads the
   // OS media query alone, which is why this is the app's hook and not that one.
@@ -2018,6 +2019,7 @@ useEffect(() => {
           onSidebarWidthChange={setSidebarWidth}
           onNavigateAlbum={handleNavigateAlbum}
           onNavigatePlaylist={handleNavigatePlaylist}
+          onOpenDownloads={() => handleOpenBrowse("downloads")}
           showSearchBar={activeTab?.view !== "settings" && !playerUIState.isLyricsOpen}
           onOpenSearch={() => setIsSearchOpen(true)}
           canGoBack={canNavigateBack}

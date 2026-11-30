@@ -9,6 +9,7 @@ use windows::{
         MediaPlaybackCommandManagerNextReceivedEventArgs,
         MediaPlaybackCommandManagerPauseReceivedEventArgs,
         MediaPlaybackCommandManagerPlayReceivedEventArgs,
+        MediaPlaybackCommandManagerPositionReceivedEventArgs,
         MediaPlaybackCommandManagerPreviousReceivedEventArgs, MediaPlayer,
     },
     Media::{
@@ -70,6 +71,7 @@ struct NativeMediaSession {
     _pause_token: i64,
     _next_token: i64,
     _previous_token: i64,
+    _position_token: i64,
 }
 
 impl WindowsMediaSession {
@@ -126,6 +128,11 @@ impl NativeMediaSession {
             .and_then(|_| {
                 command_manager
                     .PreviousBehavior()?
+                    .SetEnablingRule(MediaCommandEnablingRule::Always)
+            })
+            .and_then(|_| {
+                command_manager
+                    .PositionBehavior()?
                     .SetEnablingRule(MediaCommandEnablingRule::Always)
             })
             .map_err(|error| error.to_string())?;
@@ -186,6 +193,25 @@ impl NativeMediaSession {
             }))
             .map_err(|error| error.to_string())?;
 
+        // Timeline scrubbing in the media overlay (#214). Same payload linux_media.rs sends.
+        let position_app = app.clone();
+        let position_token = command_manager
+            .PositionReceived(&TypedEventHandler::<
+                MediaPlaybackCommandManager,
+                MediaPlaybackCommandManagerPositionReceivedEventArgs,
+            >::new(move |_sender, args| {
+                if let Some(args) = args.as_ref() {
+                    args.SetHandled(true)?;
+                    let position_sec = args.Position()?.Duration as f64 / 10_000_000.0;
+                    let _ = position_app.emit(
+                        MEDIA_CONTROL_EVENT,
+                        serde_json::json!({ "action": "seekTo", "positionSec": position_sec }),
+                    );
+                }
+                Ok(())
+            }))
+            .map_err(|error| error.to_string())?;
+
         // No ButtonPressed handler: Next/PreviousReceived already fire for it; both skipped twice (#136).
         let taskbar_toolbar = ThumbnailToolbar::new(&app).ok();
 
@@ -199,6 +225,7 @@ impl NativeMediaSession {
             _pause_token: pause_token,
             _next_token: next_token,
             _previous_token: previous_token,
+            _position_token: position_token,
         })
     }
 

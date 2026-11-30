@@ -8,7 +8,7 @@ import { DiscordIcon, GitHubIcon, LastFmIcon, LoginIcon, SettingsIcon, YouTubeMu
 import { GITHUB_REPOSITORY_URL } from "../links";
 import { DiscordRpcService } from "../../player/DiscordRPC";
 import { useDiscordPresenceEnabled } from "../settings/discord";
-import { setLastFmScrobblingEnabled, useLastFmScrobblingEnabled } from "../settings/lastfm";
+import { setLastFmScrobblingEnabled, useLastFmHidden, useLastFmScrobblingEnabled } from "../settings/lastfm";
 import { setYouTubeScrobbling, useYouTubeScrobbling } from "../settings/youtubeAccount";
 import { logInternalError, logInternalInfo, logInternalWarn } from "../../internal/logging";
 import {
@@ -110,7 +110,8 @@ export function TitleBar({
   const notificationsVisible = useToolbarItemVisible("notifications");
   const downloadsVisible = useToolbarItemVisible("downloads");
   const discordVisible = useToolbarItemVisible("discord");
-  const lastFmVisible = useToolbarItemVisible("lastfm");
+  const lastFmHidden = useLastFmHidden();
+  const lastFmVisible = useToolbarItemVisible("lastfm") && !lastFmHidden;
   const ytMusicVisible = useToolbarItemVisible("ytmusic");
   const githubVisible = useToolbarItemVisible("github");
   const homePointerRef = useRef<{

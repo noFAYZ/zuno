@@ -1,6 +1,7 @@
 import { getCachedJson, setCachedJson } from "../internal/cache";
 import { logInternalWarn } from "../internal/logging";
 import { tauriFetch } from "./youtube/tauriFetch";
+import { TRANSLATION_ROMANIZED } from "../ui/settings/lyricsTranslation";
 
 /**
  * Lyric translation through Google's undocumented `translate_a` endpoint.
@@ -86,6 +87,41 @@ export function alignChunk(translated: string, lineCount: number): string[] | nu
   return parts.map((part) => part.trim());
 }
 
+/** The endpoint flattens newlines when romanizing; this survives every script tried. */
+const ROMANIZED_SEPARATOR = "¶";
+
+/**
+ * Pulls romanized lines out of a `dt=rm` response: `[[[null, null, null, "romanized"]], ...]`.
+ *
+ * Lines already in Latin letters come back unchanged and are blanked, so they don't show twice.
+ */
+export function parseRomanization(body: unknown, lines: string[]): string[] | null {
+  if (!Array.isArray(body) || !Array.isArray(body[0])) return null;
+  let text = "";
+  for (const segment of body[0]) {
+    if (Array.isArray(segment) && typeof segment[3] === "string") text += segment[3];
+  }
+  const parts = text.split(ROMANIZED_SEPARATOR).map((part) => part.trim());
+  if (parts.length !== lines.length) return null;
+  return parts.map((part, index) => (part.toLowerCase() === lines[index].trim().toLowerCase() ? "" : part));
+}
+
+async function requestRomanization(lines: string[]): Promise<string[] | null> {
+  const params = new URLSearchParams({
+    client: "gtx",
+    sl: "auto",
+    tl: "en",
+    dt: "rm",
+    q: lines.join(` ${ROMANIZED_SEPARATOR} `),
+  });
+  const response = await tauriFetch(`https://translate.googleapis.com/translate_a/single?${params}`, {
+    headers: { Accept: "application/json" },
+    timeoutMs: REQUEST_TIMEOUT_MS,
+  });
+  if (!response.ok) return null;
+  return parseRomanization(await response.json(), lines);
+}
+
 async function requestTranslation(text: string, targetLang: string): Promise<string | null> {
   const params = new URLSearchParams({
     client: "gtx",
@@ -138,8 +174,10 @@ export async function translateLines(
 
   for (const chunk of chunks) {
     try {
-      const result = await requestTranslation(chunk.join("\n"), targetLang);
-      const aligned = result === null ? null : alignChunk(result, chunk.length);
+      const aligned = targetLang === TRANSLATION_ROMANIZED
+        ? await requestRomanization(chunk)
+        : await requestTranslation(chunk.join("\n"), targetLang)
+          .then((result) => (result === null ? null : alignChunk(result, chunk.length)));
       if (aligned) {
         translated.push(...aligned);
         anyAligned = true;
