@@ -21,14 +21,20 @@ fn main() {
     // Ensure the app never inherits that overlay.
     std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
 
-    // ponytail: NVIDIA only, since that is every report so far; widen the check if other GPUs show up.
-    // WebKitGTK's DMA-BUF renderer kills the app on NVIDIA under Wayland ("Error 71", #140, #125).
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
-        && std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && std::path::Path::new("/proc/driver/nvidia/version").exists()
     {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        // Widen explicit sync suppression to all non-Hyprland Wayland sessions on NVIDIA (#140, #280210).
+        // Disabling explicit sync avoids Error 71 while keeping DMA-BUF hardware acceleration active.
+        let is_hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+        let is_wayland = webkit2gtk_nvidia_quirk::is_wayland_session();
+
+        let disable_nv_sync = is_wayland
+            && !is_hyprland
+            && webkit2gtk_nvidia_quirk::is_primary_gpu_nvidia();
+
+        let options = webkit2gtk_nvidia_quirk::ApplyWorkaroundOptions::default()
+            .force_disable_nv_explicit_sync(disable_nv_sync);
+        webkit2gtk_nvidia_quirk::apply_workaround_with_options(options);
     }
 
     zuno_lib::run()
