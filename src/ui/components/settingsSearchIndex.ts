@@ -9,7 +9,7 @@ export type SettingsSearchEntry = {
 
 const ENTRIES: SettingsSearchEntry[] = [
   { tab: "about", category: "Account", title: "Account", description: "Sign in and manage your YouTube Music account." },
-  { tab: "about", category: "Account", title: "Last.fm", description: "Connect Last.fm and scrobble plays." },
+  { tab: "about", category: "Account", title: "Last.fm", description: "Connect Last.fm and scrobble plays, or hide it entirely." },
   { tab: "about", category: "Account", title: "Discord presence", description: "Show what you are playing and hide status when paused." },
   { tab: "about", category: "Account", title: "Updates", description: "Check for and install Zuno updates." },
   { tab: "appearance", category: "Appearance", title: "Theme", description: "Choose light, dark, or system theme." },
@@ -29,8 +29,8 @@ const ENTRIES: SettingsSearchEntry[] = [
   { tab: "system", category: "Library", title: "Cache", description: "Set cache size and clear cached content." },
   { tab: "system", category: "Library", title: "Downloads", description: "Set offline storage limits and remove downloads." },
   { tab: "system", category: "Library", title: "Streaming quality", description: "Choose quality for music played over the network." },
-  { tab: "system", category: "Library", title: "Download quality", description: "Choose quality for offline music." },
-  { tab: "system", category: "Library", title: "Lyrics", description: "Translate lyrics, set text size, and choose a source." },
+  { tab: "system", category: "Library", title: "Download quality", description: "Choose quality for offline music, and auto-download songs you play often." },
+  { tab: "system", category: "Library", title: "Lyrics", description: "Translate or romanize lyrics, music video background, text size, and source." },
   { tab: "system", category: "Library", title: "Launch at startup", description: "Start Zuno when your computer starts." },
   { tab: "system", category: "Library", title: "Remember window size and location", description: "Restore the main window geometry." },
   { tab: "system", category: "Library", title: "Troubleshooting", description: "Open logs or reset Zuno data." },

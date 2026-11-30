@@ -23,6 +23,8 @@ import { LYRICS_SOURCES } from "../../datasource/youtube/lyricsSources";
 import { FloatingPanel } from "../components/FloatingPanel";
 import { logInternalWarn } from "../../internal/logging";
 import { playerController, shallowEqual, usePlayerSelector } from "../../player/playerStore";
+import { MusicVideoBackdrop } from "../components/MusicVideoBackdrop";
+import { useMusicVideoEnabled } from "../settings/musicVideo";
 import { playerUIStore, usePlayerUIState } from "../stores/playerUIStore";
 import { ArtistLinks } from "../components/ArtistLinks";
 import { TrackArtwork } from "../components/TrackArtwork";
@@ -88,6 +90,7 @@ export function LyricsView({ onClose }: LyricsViewProps) {
   const isPlaying = playerState.status === "playing";
   const reduce = useReduceMotion();
   const isFullscreen = usePlayerUIState().isLyricsFullscreen;
+  const musicVideoEnabled = useMusicVideoEnabled();
   const offset = useLyricsOffset(track?.id);
   const fontScale = useLyricsFontScale();
   const translationLang = useLyricsTranslationLang();
@@ -423,6 +426,7 @@ export function LyricsView({ onClose }: LyricsViewProps) {
 
   const sourceLabel = lyrics?.sourceLabel;
   const timingLabel = hasLines ? (isSynced ? "Synced" : "Unsynced") : null;
+  const showVideo = musicVideoEnabled && isOnline && track !== null && track.source !== "local";
   const emptyMessage = !isOnline
     ? "You're offline. Lyrics need a connection."
     : failed
@@ -437,7 +441,11 @@ export function LyricsView({ onClose }: LyricsViewProps) {
       {/* The cover, oversized and blurred once into a canvas (see BlurredArtwork), is the only
           colour on the screen; the drift then moves a plain texture, which the compositor does cheaply. */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
-        {track?.artworkUrl && (
+        {showVideo ? (
+          <div data-fx="ambient" className="absolute inset-0">
+            <MusicVideoBackdrop key={track.id} videoId={track.id} isPlaying={isPlaying} />
+          </div>
+        ) : track?.artworkUrl && (
           <div
             key={track.artworkUrl}
             data-fx="ambient"
@@ -446,7 +454,13 @@ export function LyricsView({ onClose }: LyricsViewProps) {
             <BlurredArtwork artworkUrl={track.artworkUrl} className="size-full" />
           </div>
         )}
-        <div className="absolute inset-0 bg-gradient-to-b from-background/75 via-background/88 to-background" />
+        <div
+          className={cn(
+            "absolute inset-0 bg-gradient-to-b to-background",
+            // Lighter for the video: it is meant to be seen at the top of the page.
+            showVideo ? "from-background/30 via-background/70" : "from-background/75 via-background/88",
+          )}
+        />
       </div>
 
       {/*

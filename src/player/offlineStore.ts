@@ -216,6 +216,10 @@ export function startOfflineProgressFeed(): void {
   });
 }
 
+export function getOfflineFailure(trackId: string): string | null {
+  return state.failed[trackId] ?? null;
+}
+
 export function getOfflineStatus(trackId: string): OfflineStatus {
   if (state.entries[trackId]) return "ready";
   // A download cancelled mid-transfer is still `downloadingId` until it lands and is discarded.
@@ -413,6 +417,8 @@ export async function removeAllDownloads(): Promise<void> {
 
 /** Track objects for queued ids, so the worker has metadata without re-fetching. */
 const pendingTracks = new Map<string, Track>();
+/** Tracks already given their one automatic retry (#216). */
+const retriedTracks = new Set<string>();
 
 async function pump(): Promise<void> {
   /*
@@ -460,6 +466,7 @@ async function pump(): Promise<void> {
           continue;
         }
         logInternalInfo("offlineStore.download complete", { trackId, byteLength });
+        retriedTracks.delete(trackId);
         const hasArtwork = await saveArtwork(track);
         pendingTracks.delete(trackId);
         {
@@ -490,6 +497,15 @@ async function pump(): Promise<void> {
           continue;
         }
         const message = getInvokeErrorMessage(error);
+        // One retry from the back of the queue before it counts as failed; most failures are a refused URL.
+        if (!retriedTracks.has(trackId)) {
+          retriedTracks.add(trackId);
+          pendingTracks.set(trackId, track);
+          logInternalWarn("offlineStore.download retrying", { trackId, error: message });
+          setState({ downloadingId: null, progress: null, queued: [...state.queued, trackId] });
+          continue;
+        }
+        retriedTracks.delete(trackId);
         logInternalError("offlineStore.download failed", error, { trackId });
         setState({ downloadingId: null, progress: null, failed: { ...state.failed, [trackId]: message } });
       }

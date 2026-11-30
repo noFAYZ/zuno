@@ -11,6 +11,8 @@ const STORAGE_KEY = "lyrics-translation-lang";
 const CHANGE_EVENT = "lyrics-translation-change";
 
 export const TRANSLATION_OFF = "off";
+/** Not a language: the original words in Latin letters (#219). */
+export const TRANSLATION_ROMANIZED = "romanized";
 
 /** Codes the endpoint accepts; the labels come from the platform, not from a table here. */
 export const TRANSLATION_LANGUAGES = [

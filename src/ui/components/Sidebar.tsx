@@ -20,11 +20,14 @@ import {
   AlbumIcon,
   CheckIcon,
   CloseIcon,
+  DownloadIcon,
   FolderIcon,
   PinIcon,
+  PlayIcon,
   PlaylistIcon,
   RefreshIcon,
   SearchIcon,
+  ShuffleIcon,
   SortIcon,
 } from "@/ui/icons";
 import type { Album, Playlist } from "../../datasource/types";
@@ -44,6 +47,8 @@ import { useHiddenPlaylistIds } from "../settings/hiddenPlaylists";
 import { usePinnedPlaylistIds } from "../settings/pinnedPlaylists";
 import { ArtistLinks } from "./ArtistLinks";
 import { TrackArtwork } from "./TrackArtwork";
+import { useOfflineState } from "../../player/offlineStore";
+import { playDownloads } from "../downloadsPlayback";
 import { usePlaylistContextMenu } from "./PlaylistContextMenu";
 import { Button } from "@/components/motion/button";
 import { AddCircleIcon } from "@solar-icons/react/bold-duotone";
@@ -126,6 +131,63 @@ interface SidebarProps {
   onWidthChange: (width: number) => void;
   onNavigateAlbum: (album: Album) => void;
   onNavigatePlaylist: (playlist: Playlist) => void;
+  onOpenDownloads?: () => void;
+}
+
+/**
+ * Offline songs at the top of the rail, with Play all and Shuffle (#217). Hidden until something
+ * is downloaded.
+ */
+function DownloadedEntry({ compact, onOpen }: { compact: boolean; onOpen?: () => void }) {
+  const count = Object.keys(useOfflineState().entries).length;
+  if (count === 0) return null;
+  const subtitle = `${count} ${count === 1 ? "song" : "songs"}`;
+  const iconButton = cn(
+    "grid size-7 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors",
+    "hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+  );
+
+  return (
+    // A direct flex item of the rail, so `mx-auto w-fit` centres it when collapsed.
+    <div
+      className={cn(
+        "mb-2 flex shrink-0 items-center gap-1",
+        compact ? "mx-auto w-fit" : "mx-2 rounded-xl bg-card/60 p-1.5",
+      )}
+    >
+      <SidebarItemTooltip enabled={compact} title="Downloaded" subtitle={subtitle}>
+        <button
+          type="button"
+          onClick={onOpen}
+          aria-label={`Downloaded, ${subtitle}`}
+          className={cn(
+            "flex min-w-0 items-center gap-2.5 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            !compact && "flex-1",
+          )}
+        >
+          <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-primary/15 text-primary">
+            <DownloadIcon size={18} aria-hidden="true" />
+          </span>
+          {!compact && (
+            <span className="flex min-w-0 flex-col">
+              <span className="truncate text-sm font-medium text-foreground">Downloaded</span>
+              <span className="truncate text-xs text-muted-foreground">{subtitle}</span>
+            </span>
+          )}
+        </button>
+      </SidebarItemTooltip>
+      {!compact && (
+        <>
+          <button type="button" aria-label="Play all downloads" onClick={() => void playDownloads(false)} className={iconButton}>
+            <PlayIcon size={16} aria-hidden="true" />
+          </button>
+          <button type="button" aria-label="Shuffle downloads" onClick={() => void playDownloads(true)} className={iconButton}>
+            <ShuffleIcon size={16} aria-hidden="true" />
+          </button>
+        </>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -473,6 +535,7 @@ export function Sidebar({
   onWidthChange,
   onNavigateAlbum,
   onNavigatePlaylist,
+  onOpenDownloads,
 }: SidebarProps) {
   const libraryState = useLibraryState();
   const { openPlaylistMenu, openAlbumMenu } = usePlaylistContextMenu();
@@ -1121,6 +1184,7 @@ export function Sidebar({
       */}
 
       <div className="flex min-h-0 flex-1 flex-col">
+        <DownloadedEntry compact={shouldHideText} onOpen={onOpenDownloads} />
         {/*
           The list filter. Deliberately quieter than the destinations above: it does not
           change the page, only what the list below shows, and styling it identically was

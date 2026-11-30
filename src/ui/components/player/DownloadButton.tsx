@@ -35,6 +35,7 @@ export function DownloadButton() {
   const isQueued = queuePosition >= 0;
   const progress = isDownloading ? offline.progress : null;
 
+  const failure = offline.failed[track.id];
   const label = isReady
     ? "Remove download"
     : isDownloading
@@ -43,7 +44,9 @@ export function DownloadButton() {
         : `Downloading, ${Math.round(progress)}% — cancel`
       : isQueued
         ? `Queued to download, ${queuePosition + 1} in line — cancel`
-        : "Download for offline";
+        : failure
+          ? `Couldn't download: ${failure} — retry`
+          : "Download for offline";
 
   const onClick = () => {
     if (isReady) void removeDownload(track.id);

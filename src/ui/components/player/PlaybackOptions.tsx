@@ -1,15 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { cn, formatMinutesSeconds } from "@/lib/utils";
+import { RangeSlider } from "@/components/motion/range-slider";
+import { Switch } from "@/components/motion/switch";
 import { Tooltip } from "@/components/motion/tooltip";
 import { ClockIcon, SpeedIcon } from "@/ui/icons";
-import { playerController } from "../../../player/playerStore";
+import { playerController, usePlayerSelector } from "../../../player/playerStore";
 import { FloatingPanel } from "../FloatingPanel";
 import { MiniEqualizer } from "./MiniEqualizer";
 import { isEqualizerFlat, useEqualizer, useEqualizerEnabled } from "../../settings/equalizer";
 import { useAudioEngineMode } from "../../settings/audioEngine";
 
-/** Offered speeds. Wider than a podcast app needs, narrow enough to stay a single row. */
-const SPEEDS = [0.75, 1, 1.25, 1.5, 2] as const;
+/** 0.05 steps (#215). The YouTube player snaps to its own 0.25 steps. */
+const formatRate = (rate: number) => `${Number(rate.toFixed(2))}×`;
 
 /** Sleep durations, plus "end of track" which is handled separately. */
 const SLEEP_MINUTES = [15, 30, 45, 60, 90] as const;
@@ -27,8 +29,12 @@ const formatCountdown = (remainingMs: number) => formatMinutesSeconds(Math.ceil(
  */
 export function PlaybackOptions() {
   const [isOpen, setIsOpen] = useState(false);
-  const [rate, setRate] = useState(() => playerController.getPlaybackRate());
-  const [pitch, setPitch] = useState(() => playerController.getPitch());
+  // Read live rather than held in state: a locked track brings its own speed and pitch.
+  const trackId = usePlayerSelector((state) => state.currentTrack?.id ?? null);
+  const [, rerender] = useReducer((count: number) => count + 1, 0);
+  const rate = playerController.getPlaybackRate();
+  const pitch = playerController.getPitch();
+  const locked = trackId !== null && playerController.isTrackSpeedLocked();
   const canShiftPitch = useAudioEngineMode() === "rust";
   const [remainingMs, setRemainingMs] = useState<number | null>(
     () => playerController.getSleepTimerRemainingMs(),
@@ -57,13 +63,13 @@ export function PlaybackOptions() {
   }, [isSleeping]);
 
   const applyRate = (next: number) => {
-    playerController.setPlaybackRate(next);
-    setRate(playerController.getPlaybackRate());
+    playerController.setPlaybackRate(Math.round(next * 100) / 100);
+    rerender();
   };
 
   const applyPitch = (next: number) => {
     playerController.setPitch(next);
-    setPitch(playerController.getPitch());
+    rerender();
   };
 
   const applySleep = (minutes: number | null) => {
@@ -98,7 +104,7 @@ export function PlaybackOptions() {
                 <span className="text-[11px] tabular-nums">{formatCountdown(remainingMs)}</span>
               </>
             ) : rate !== 1 ? (
-              <span className="text-[11px] font-semibold tabular-nums">{rate}&times;</span>
+              <span className="text-[11px] font-semibold tabular-nums">{formatRate(rate)}</span>
             ) : (
               <SpeedIcon size={17} aria-hidden="true" />
             )}
@@ -108,55 +114,55 @@ export function PlaybackOptions() {
     >
       <div className="flex flex-col gap-3">
         <div className="flex flex-col gap-1.5">
-          <span className="text-xs font-medium text-foreground">Playback speed</span>
-          <div className="flex rounded-lg bg-card p-0.5" role="radiogroup" aria-label="Playback speed">
-            {SPEEDS.map((value) => (
-              <button
-                key={value}
-                type="button"
-                role="radio"
-                aria-checked={rate === value}
-                onClick={() => applyRate(value)}
-                className={cn(
-                  "flex-1 rounded-md px-1 py-1 text-[11px] font-medium tabular-nums transition-colors",
-                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                  rate === value
-                    ? "bg-background text-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {value}&times;
-              </button>
-            ))}
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-foreground">Playback speed</span>
+            <span className="flex items-center gap-1">
+              <span className="text-[11px] tabular-nums text-muted-foreground">{formatRate(rate)}</span>
+              <ResetButton label="Reset speed" disabled={rate === 1} onClick={() => applyRate(1)} />
+            </span>
           </div>
+          <RangeSlider
+            value={rate}
+            min={0.5}
+            max={2}
+            step={0.05}
+            showTicks={false}
+            onValueChange={applyRate}
+            aria-label="Playback speed"
+          />
         </div>
 
         {canShiftPitch && (
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-foreground" id="pitch-label">Pitch</span>
-            <div className="flex items-center rounded-lg bg-card p-0.5" role="group" aria-labelledby="pitch-label">
-              {[
-                { step: -1, label: "−", name: "Lower pitch a semitone" },
-                { step: 0, label: pitch === 0 ? "0" : `${pitch > 0 ? "+" : ""}${pitch}`, name: "Reset pitch" },
-                { step: 1, label: "+", name: "Raise pitch a semitone" },
-              ].map(({ step, label, name }) => (
-                <button
-                  key={step}
-                  type="button"
-                  aria-label={name}
-                  disabled={step === 0 ? pitch === 0 : Math.abs(pitch + step) > 12}
-                  onClick={() => applyPitch(step === 0 ? 0 : pitch + step)}
-                  className={cn(
-                    "min-w-8 rounded-md px-2 py-1 text-[11px] font-medium tabular-nums transition-colors",
-                    "text-muted-foreground hover:text-foreground disabled:pointer-events-none",
-                    "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                    step === 0 && pitch !== 0 && "text-primary",
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <span className="flex items-center gap-1">
+              <ResetButton label="Reset pitch" disabled={pitch === 0} onClick={() => applyPitch(0)} />
+              <span className="flex items-center rounded-lg bg-card p-0.5" role="group" aria-labelledby="pitch-label">
+                <StepButton label="Lower pitch a semitone" disabled={pitch <= -12} onClick={() => applyPitch(pitch - 1)}>
+                  −
+                </StepButton>
+                <span className={cn("min-w-8 text-center text-[11px] font-medium tabular-nums", pitch !== 0 && "text-primary")}>
+                  {pitch > 0 ? `+${pitch}` : pitch}
+                </span>
+                <StepButton label="Raise pitch a semitone" disabled={pitch >= 12} onClick={() => applyPitch(pitch + 1)}>
+                  +
+                </StepButton>
+              </span>
+            </span>
+          </div>
+        )}
+
+        {trackId !== null && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-foreground" id="speed-lock-label">Remember for this track</span>
+            <Switch
+              checked={locked}
+              onCheckedChange={(next) => {
+                playerController.setTrackSpeedLocked(next);
+                rerender();
+              }}
+              aria-labelledby="speed-lock-label"
+            />
           </div>
         )}
 
@@ -198,5 +204,46 @@ export function PlaybackOptions() {
         <MiniEqualizer />
       </div>
     </FloatingPanel>
+  );
+}
+
+function ResetButton({ label, disabled, onClick }: { label: string; disabled: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className="rounded-full px-2 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10 disabled:pointer-events-none disabled:text-muted-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      Reset
+    </button>
+  );
+}
+
+function StepButton({
+  label,
+  disabled,
+  onClick,
+  children,
+}: {
+  label: string;
+  disabled: boolean;
+  onClick: () => void;
+  children: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className={cn(
+        "min-w-7 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground disabled:pointer-events-none disabled:opacity-40",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+      )}
+    >
+      {children}
+    </button>
   );
 }

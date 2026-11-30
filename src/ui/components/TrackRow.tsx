@@ -13,6 +13,7 @@ import { CheckActiveIcon, CheckIcon, DislikeActiveIcon, DislikeIcon, DownloadIco
 import { Loader, MusicVisualizer } from "@/components/motion/loader";
 import {
   useUnavailableOffline,
+  getOfflineFailure,
   queueDownload,
   removeDownload,
   useOfflineProgress,
@@ -99,7 +100,15 @@ function DownloadAction({ track }: { track: Track }) {
     : `Download ${track.title}`;
 
   return (
-    <Tooltip content={status === "ready" ? "Downloaded — click to remove" : "Download"}>
+    <Tooltip
+      content={
+        status === "ready"
+          ? "Downloaded — click to remove"
+          : status === "failed"
+            ? `Couldn't download: ${getOfflineFailure(track.id)} — click to retry`
+            : "Download"
+      }
+    >
       <span
         role="button"
         tabIndex={0}

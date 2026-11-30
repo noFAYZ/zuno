@@ -157,7 +157,8 @@ export function Tooltip({
     const right = rect.right - shift;
     const maxRight = window.innerWidth - VIEWPORT_MARGIN;
     const next = right > maxRight ? maxRight - right : left < VIEWPORT_MARGIN ? VIEWPORT_MARGIN - left : 0;
-    if (next !== shift) setShift(next);
+    // A tolerance, not `!==`: sub-pixel rects never measure back exactly, which looped forever (#212).
+    if (Math.abs(next - shift) >= 1) setShift(next);
   }, [open, coords, shift]);
 
   const show = useCallback(() => {

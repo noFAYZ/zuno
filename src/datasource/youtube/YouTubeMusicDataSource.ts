@@ -65,7 +65,6 @@ import {
   type AudioQuality,
 } from "../../internal/audioQuality";
 import {
-  usesAuthenticatedStreaming,
   usesYouTubeScrobbling,
 } from "../../ui/settings/youtubeAccount";
 import { usesRustAudioEngine } from "../../ui/settings/audioEngine";
@@ -5794,22 +5793,12 @@ export class YouTubeMusicDataSource extends DataSource {
     };
   }
 
-  /**
-   * Resolves a URL for *playback*.
-   *
-   * The only place the authenticated-streaming preference is read. On, the signed-in music
-   * client goes first — the one a Premium entitlement could be read from, and the one proven to
-   * serve whole files without a PO token. Off keeps the anonymous attested client in front,
-   * which is the long-standing behaviour.
-   */
+  /** Resolves a URL for *playback*: the anonymous attested client first, as downloads do. */
   async resolveStreamUrl(
     track: Track,
     quality: AudioQuality = getStreamingQuality(),
   ): Promise<{ url: string; mimeType: string; cookie?: string }> {
-    const order: ClientLabel[] = usesAuthenticatedStreaming()
-      ? ["music", "download", "web"]
-      : ["download", "music", "web"];
-    return this.resolveStream(track, quality, order);
+    return this.resolveStream(track, quality, ["download", "music", "web"]);
   }
 
   /**

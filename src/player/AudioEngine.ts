@@ -11,7 +11,7 @@ type YouTubePlayerEvent = {
   data: number;
 };
 
-type YouTubePlayer = {
+export type YouTubePlayer = {
   /** Optional: present on the IFrame API, absent in older embeds. */
   setPlaybackRate?(rate: number): void;
   cueVideoById(videoId: string): void;
@@ -196,7 +196,7 @@ function allowYouTubeIframePlayback(host: HTMLElement): void {
   iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
 }
 
-function loadYouTubeIframeApi(): Promise<void> {
+export function loadYouTubeIframeApi(): Promise<void> {
   if (window.YT?.Player) return Promise.resolve();
   if (iframeApiPromise) return iframeApiPromise;
 

@@ -6,9 +6,16 @@ import { AudioEngine, isEmbedRestrictedPlaybackError } from "./AudioEngine";
 import * as rustAudio from "./rustAudio";
 import { Queue } from "./Queue";
 import { NavigationCoalescer } from "./navigationCoalescer";
-import { recordPlay } from "./playHistory";
+import { getPlayHistory, recordPlay } from "./playHistory";
 import { computeQueueWindow } from "./queueWindow";
-import { getOfflineTrack, isPlayableOffline, isTrackDownloaded } from "./offlineStore";
+import {
+  getOfflineStatus,
+  getOfflineTrack,
+  isPlayableOffline,
+  isTrackDownloaded,
+  queueDownload,
+} from "./offlineStore";
+import { AUTO_DOWNLOAD_PLAYS, usesAutoDownload } from "../ui/settings/autoDownload";
 import { isOnline } from "../internal/connectivity";
 import { findPlayableIndex } from "./playableIndex";
 import { hasPreloadDeck } from "./preloadDeck";
@@ -20,6 +27,7 @@ import {
   readPlaybackSettings,
   savePlaybackSettings,
   type PlaybackSettings,
+  type TrackSpeed,
 } from "./playbackSettings";
 
 /**
@@ -205,6 +213,10 @@ export class PlayerController {
   private warmingStream = false;
   private crossfadeSec = 0;
   private gaplessEnabled = true;
+  /** Speed and pitch for tracks without an override; the engine holds whichever is live. */
+  private globalRate = 1;
+  private globalPitch = 0;
+  private trackOverrides: Record<string, TrackSpeed> = {};
   /** Whether the Rust engine was last told to hand over by itself; see `queueGapless`. */
   private gaplessQueued = false;
   private stopTransitionTicker: (() => void) | null = null;
@@ -314,6 +326,7 @@ export class PlayerController {
       volume: this.audioEngine.getVolume(),
       muted: this.audioEngine.isMuted(),
     };
+    this.applyTrackSpeed();
     this.emit();
     if (session.currentTrack) {
       void this.refreshRestoredTrackMetadata(session.currentTrack, restoreRequestId);
@@ -323,11 +336,14 @@ export class PlayerController {
   applyPlaybackSettings(settings: PlaybackSettings, persist = true): void {
     this.audioEngine.setVolume(settings.volume);
     this.audioEngine.setMuted(settings.muted);
-    if (settings.playbackRate !== undefined) {
-      this.audioEngine.setPlaybackRate(settings.playbackRate);
+    if (settings.playbackRate !== undefined) this.globalRate = settings.playbackRate;
+    if (settings.pitchSemitones !== undefined) this.globalPitch = settings.pitchSemitones;
+    if (settings.trackOverrides && typeof settings.trackOverrides === "object") {
+      this.trackOverrides = settings.trackOverrides;
     }
-    if (settings.pitchSemitones !== undefined) {
-      this.audioEngine.setPitch(settings.pitchSemitones);
+    // Not on volume-only calls: those come per pointer move, and re-applying speed is an IPC each.
+    if (settings.playbackRate !== undefined || settings.pitchSemitones !== undefined || settings.trackOverrides) {
+      this.applyTrackSpeed();
     }
     /*
      * Absent means "leave alone", not "reset".
@@ -693,14 +709,50 @@ export class PlayerController {
 
   setPlaybackRate(rate: number): void {
     this.audioEngine.setPlaybackRate(rate);
-    savePlaybackSettings(this.currentPlaybackSettings());
-    this.emit();
+    this.storeSpeed({ rate: this.audioEngine.getPlaybackRate() });
   }
 
   setPitch(semitones: number): void {
     this.audioEngine.setPitch(semitones);
+    this.storeSpeed({ pitch: this.audioEngine.getPitch() });
+  }
+
+  /** Whether the current track keeps its own speed and pitch, across restarts (#215). */
+  isTrackSpeedLocked(): boolean {
+    const id = this.state.currentTrack?.id;
+    return Boolean(id && this.trackOverrides[id]);
+  }
+
+  setTrackSpeedLocked(locked: boolean): void {
+    const id = this.state.currentTrack?.id;
+    if (!id) return;
+    const { [id]: _dropped, ...rest } = this.trackOverrides;
+    this.trackOverrides = locked
+      ? { ...rest, [id]: { rate: this.audioEngine.getPlaybackRate(), pitch: this.audioEngine.getPitch() } }
+      : rest;
+    this.applyTrackSpeed();
     savePlaybackSettings(this.currentPlaybackSettings());
     this.emit();
+  }
+
+  /** A change goes to the current track's override when it has one, the global values otherwise. */
+  private storeSpeed(change: Partial<TrackSpeed>): void {
+    const id = this.state.currentTrack?.id;
+    const override = id ? this.trackOverrides[id] : undefined;
+    if (id && override) {
+      this.trackOverrides = { ...this.trackOverrides, [id]: { ...override, ...change } };
+    } else {
+      this.globalRate = change.rate ?? this.globalRate;
+      this.globalPitch = change.pitch ?? this.globalPitch;
+    }
+    savePlaybackSettings(this.currentPlaybackSettings());
+    this.emit();
+  }
+
+  private applyTrackSpeed(): void {
+    const override = this.trackOverrides[this.state.currentTrack?.id ?? ""];
+    this.audioEngine.setPlaybackRate(override?.rate ?? this.globalRate);
+    this.audioEngine.setPitch(override?.pitch ?? this.globalPitch);
   }
 
   getPitch(): number {
@@ -1460,7 +1512,9 @@ export class PlayerController {
   }
 
   private setState(partial: Partial<PlayerState>) {
+    const previousTrackId = this.state.currentTrack?.id;
     this.state = { ...this.state, ...partial };
+    if (this.state.currentTrack?.id !== previousTrackId) this.applyTrackSpeed();
     this.syncTransitionTicker();
     this.syncScrobbleTicker();
     this.emit();
@@ -1601,13 +1655,13 @@ export class PlayerController {
   }
 
   /**
-   * Starts reporting a play, when the provider and the engine both allow it.
+   * Starts reporting a play, whichever engine plays it.
    *
-   * Gated on native playback because the IFrame embed reports its own plays — pinging as well
-   * would count every track twice. Local files have no provider history to report to.
+   * The IFrame embed was assumed to report its own plays and was skipped; it doesn't — the hidden
+   * frame isn't signed in (#218). Local files have no provider history to report to.
    */
   private beginPlayReport(track: Track): void {
-    if (!this.audioEngine.usesNativeAudio() || track.source === "local") return;
+    if (track.source === "local") return;
     void this.dataSource.beginPlayReport?.(track);
   }
 
@@ -1619,9 +1673,7 @@ export class PlayerController {
   }
 
   private syncScrobbleTicker(): void {
-    const wanted = this.state.status === "playing"
-      && this.isTabActive
-      && this.audioEngine.usesNativeAudio();
+    const wanted = this.state.status === "playing" && this.isTabActive;
 
     if (wanted === (this.scrobbleTimerId !== null)) return;
 
@@ -1716,10 +1768,23 @@ export class PlayerController {
     this.audioEngine.queueGapless(target);
   }
 
+  /**
+   * Queues a song for offline once it has been played enough, when that's switched on (#217).
+   *
+   * ponytail: counts the 500-entry play history, so a song played rarely over months never
+   * qualifies; keep a per-track counter if that matters.
+   */
+  private autoDownload(track: Track): void {
+    if (!usesAutoDownload() || track.source === "local" || getOfflineStatus(track.id) !== "absent") return;
+    const plays = getPlayHistory().filter((entry) => entry.track.id === track.id).length;
+    if (plays >= AUTO_DOWNLOAD_PLAYS) queueDownload(track);
+  }
+
   private appendHistory(track: Track): Track[] {
     // The timestamped log is what the History page reads; this array stays untouched because
     // skip-back and recommendation filtering both walk it.
     recordPlay(track);
+    this.autoDownload(track);
 
     if (this.state.history[this.state.history.length - 1]?.id === track.id) {
       return this.state.history;
@@ -1837,8 +1902,9 @@ export class PlayerController {
     return {
       volume: this.state.volume,
       muted: this.state.muted,
-      playbackRate: this.audioEngine.getPlaybackRate(),
-      pitchSemitones: this.audioEngine.getPitch(),
+      playbackRate: this.globalRate,
+      pitchSemitones: this.globalPitch,
+      trackOverrides: this.trackOverrides,
       crossfadeSec: this.crossfadeSec,
       gaplessEnabled: this.gaplessEnabled,
     };

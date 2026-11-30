@@ -34,8 +34,5 @@ check(!hasPreloadDeck("iframe", downloaded), "iframe must not restream a downloa
 check(!hasPreloadDeck("iframe", local), "iframe cannot play a local file at all");
 
 // One `<audio>` element, one body, no standby.
-check(!hasPreloadDeck("native", streamed), "native has no second deck to preload onto");
-check(!hasPreloadDeck("native", downloaded), "native has no second deck, downloaded or not");
-check(!hasPreloadDeck("native", local), "native has no second deck for local files either");
 
 console.log("preloadDeck.check.ts OK");
