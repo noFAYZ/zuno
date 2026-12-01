@@ -182,7 +182,6 @@ const YOUTUBE_SLOW_PERSIST_COOKIES: [&str; 3] = ["SIDCC", "__Secure-1PSIDCC", "_
 /// Generous enough for a cold WebView2 start plus the Google redirect chain, because the cost of
 /// being a second too impatient is a sign-in prompt the user did not need.
 const YOUTUBE_SILENT_REFRESH_POLLS: u32 = 25;
-const DEFAULT_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const CURRENT_LOG_FILE_NAME: &str = "current.log";
 
 const PREVIOUS_LOG_FILE_NAME: &str = "previous.log";
@@ -191,8 +190,6 @@ const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
 
 static APP_LOG_FILE: OnceLock<Mutex<Option<(File, u64)>>> = OnceLock::new();
 
-/// Guards the cache directory and carries its running byte total once known.
-struct CacheLock(Mutex<Option<u64>>);
 /// Serializes every read-modify-write of the YouTube account store — sign-in, silent refresh,
 /// switch, remove, and the ambient cookie-rotation persist inside `proxy_http_request` all go
 /// through it. Without this, two of those racing (e.g. a rotation persisting at the same moment
@@ -530,32 +527,6 @@ fn refresh_youtube_cookie_jar(
         }
     }
     Some(merged)
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CacheSettings {
-    max_bytes: u64,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CacheEntry {
-    key: String,
-    value: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CacheStats {
-    max_bytes: u64,
-    used_bytes: u64,
-    entry_count: usize,
-}
-
-#[derive(Serialize)]
-struct CacheWriteResult {
-    changed: bool,
 }
 
 #[derive(Serialize)]
@@ -1197,34 +1168,6 @@ fn local_audio_read(path: String) -> Result<tauri::ipc::Response, CommandError> 
     framed_response(&serde_json::json!({ "mimeType": local_audio_mime_type(&path) }), &bytes)
 }
 
-fn cache_root(app: &tauri::AppHandle) -> Result<PathBuf, CommandError> {
-    app.path()
-        .app_cache_dir()
-        .map(|path| path.join("data-cache-v1"))
-        .map_err(|error| cache_error(format!("cache directory unavailable: {error}")))
-}
-
-fn cache_entries_dir(app: &tauri::AppHandle) -> Result<PathBuf, CommandError> {
-    Ok(cache_root(app)?.join("entries"))
-}
-
-fn cache_settings_path(app: &tauri::AppHandle) -> Result<PathBuf, CommandError> {
-    Ok(cache_root(app)?.join("settings.json"))
-}
-
-fn cache_key_hash(key: &str) -> u64 {
-    let mut hash = 0xcbf29ce484222325_u64;
-    for byte in key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-fn cache_entry_path(app: &tauri::AppHandle, key: &str) -> Result<PathBuf, CommandError> {
-    Ok(cache_entries_dir(app)?.join(format!("{:016x}.json", cache_key_hash(key))))
-}
-
 /// Renames `temp` over `path`; the old file stays until the new one lands (#155). Retried because a
 /// Windows scanner or the indexer often holds a just-written file for a moment.
 fn replace_file(temp: &Path, path: &Path) -> std::io::Result<()> {
@@ -1240,6 +1183,7 @@ fn replace_file(temp: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(test)]
 fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<(), CommandError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| cache_error(format!("directory creation failed: {error}")))?;
@@ -1521,138 +1465,6 @@ fn app_settings_clear(app: tauri::AppHandle) -> Result<(), CommandError> {
     })
 }
 
-fn read_cache_max_bytes(app: &tauri::AppHandle) -> u64 {
-    cache_settings_path(app)
-        .ok()
-        .and_then(|path| fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<CacheSettings>(&bytes).ok())
-        .map_or(DEFAULT_CACHE_MAX_BYTES, |settings| settings.max_bytes)
-}
-
-/// `(modified, size, path)` per entry. `cache_get` touches mtime, so oldest = least recently used.
-fn cache_files(directory: &Path) -> Vec<(SystemTime, u64, PathBuf)> {
-    let Ok(entries) = fs::read_dir(directory) else { return Vec::new() };
-    entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            if path.extension()? != "json" {
-                return None;
-            }
-            let metadata = entry.metadata().ok()?;
-            Some((metadata.modified().ok()?, metadata.len(), path))
-        })
-        .collect()
-}
-
-fn calculate_cache_stats(app: &tauri::AppHandle) -> Result<CacheStats, CommandError> {
-    let files = cache_files(&cache_entries_dir(app)?);
-    Ok(CacheStats {
-        max_bytes: read_cache_max_bytes(app),
-        used_bytes: files.iter().map(|(_, size, _)| size).sum(),
-        entry_count: files.len(),
-    })
-}
-
-/// Evicts least-recently-used entries down to 90% of the cap, from metadata alone; returns the
-/// bytes left. The headroom stops a cache sitting at its cap from evicting on every write.
-fn enforce_cache_limit(directory: &Path, max_bytes: u64) -> u64 {
-    let mut entries = cache_files(directory);
-    let mut used_bytes = entries.iter().map(|(_, size, _)| size).sum::<u64>();
-    if used_bytes <= max_bytes {
-        return used_bytes;
-    }
-    entries.sort_unstable_by_key(|(modified, _, _)| *modified);
-    for (_, size, path) in entries {
-        if used_bytes <= max_bytes / 10 * 9 {
-            break;
-        }
-        if fs::remove_file(path).is_ok() {
-            used_bytes -= size;
-        }
-    }
-    used_bytes
-}
-
-fn read_cache_entry(path: &Path) -> Option<CacheEntry> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
-}
-
-#[tauri::command(async)]
-fn cache_get(app: tauri::AppHandle, lock: tauri::State<'_, CacheLock>, key: String) -> Result<Option<String>, CommandError> {
-    let _guard = lock.0.lock().map_err(|_| cache_error("cache lock unavailable"))?;
-    let path = cache_entry_path(&app, &key)?;
-    let Some(entry) = read_cache_entry(&path).filter(|entry| entry.key == key) else {
-        return Ok(None);
-    };
-    touch(&path);
-    Ok(Some(entry.value))
-}
-
-/// Recency lives in mtime, so marking an entry used costs no rewrite.
-fn touch(path: &Path) {
-    if let Ok(file) = File::options().write(true).open(path) {
-        let _ = file.set_modified(SystemTime::now());
-    }
-}
-
-#[tauri::command(async)]
-fn cache_set(
-    app: tauri::AppHandle,
-    lock: tauri::State<'_, CacheLock>,
-    key: String,
-    value: String,
-) -> Result<CacheWriteResult, CommandError> {
-    let mut used_bytes = lock.0.lock().map_err(|_| cache_error("cache lock unavailable"))?;
-    let path = cache_entry_path(&app, &key)?;
-    if read_cache_entry(&path).is_some_and(|entry| entry.key == key && entry.value == value) {
-        touch(&path);
-        return Ok(CacheWriteResult { changed: false });
-    }
-    let size = |path: &Path| fs::metadata(path).map_or(0, |metadata| metadata.len());
-    let previous = size(&path);
-    write_json_file(&path, &CacheEntry { key, value })?;
-    let max_bytes = read_cache_max_bytes(&app);
-    // Seeded from disk once; after that each write only adjusts the running total.
-    let total = match *used_bytes {
-        Some(total) => total.saturating_sub(previous) + size(&path),
-        None => enforce_cache_limit(&cache_entries_dir(&app)?, max_bytes),
-    };
-    *used_bytes = Some(if total > max_bytes { enforce_cache_limit(&cache_entries_dir(&app)?, max_bytes) } else { total });
-    Ok(CacheWriteResult { changed: true })
-}
-
-#[tauri::command(async)]
-fn cache_stats(app: tauri::AppHandle) -> Result<CacheStats, CommandError> {
-    calculate_cache_stats(&app)
-}
-
-#[tauri::command(async)]
-fn cache_set_max_bytes(
-    app: tauri::AppHandle,
-    lock: tauri::State<'_, CacheLock>,
-    max_bytes: u64,
-) -> Result<CacheStats, CommandError> {
-    let mut used_bytes = lock.0.lock().map_err(|_| cache_error("cache lock unavailable"))?;
-    write_json_file(&cache_settings_path(&app)?, &CacheSettings { max_bytes })?;
-    *used_bytes = Some(enforce_cache_limit(&cache_entries_dir(&app)?, max_bytes));
-    calculate_cache_stats(&app)
-}
-
-#[tauri::command(async)]
-fn cache_clear(app: tauri::AppHandle, lock: tauri::State<'_, CacheLock>) -> Result<CacheStats, CommandError> {
-    let mut used_bytes = lock.0.lock().map_err(|_| cache_error("cache lock unavailable"))?;
-    *used_bytes = Some(0);
-    let entries = cache_entries_dir(&app)?;
-    if entries.exists() {
-        fs::remove_dir_all(&entries)
-            .map_err(|error| cache_error(format!("cache clear failed: {error}")))?;
-    }
-    fs::create_dir_all(entries)
-        .map_err(|error| cache_error(format!("cache directory creation failed: {error}")))?;
-    calculate_cache_stats(&app)
-}
-
 /// Key written by the frontend's durable settings layer. Read here rather than pushed from
 /// JS so the close handler answers correctly even before the webview has finished booting.
 const MINIMIZE_TO_TRAY_SETTING: &str = "minimize-to-tray";
@@ -1708,9 +1520,11 @@ fn close_or_hide_main_window(app: &tauri::AppHandle) {
             let _ = window.hide();
             set_webview_memory_low(&window, true);
         }
+        cache::trim_and_flush_async(app);
         eprintln!("[internal][tauri][info] main window hidden to tray");
         return;
     }
+    cache::trim_and_flush(app);
     app.exit(0);
 }
 
@@ -4974,7 +4788,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main_window(app);
         }))
-        .manage(CacheLock(Mutex::new(None)))
+        .manage(Arc::new(cache::CacheState::default()))
         .manage(AppSettings::default())
         .manage(AccountStoreLock(Mutex::new(())))
         .manage(YoutubeCookieJar(Mutex::new(CookieJarState::default())))
@@ -5090,7 +4904,11 @@ pub fn run() {
             // Minimise and restore both arrive as resizes.
             tauri::WindowEvent::Resized(_) if window.label() == "main" => {
                 if let Some(main) = window.app_handle().get_webview_window("main") {
-                    set_webview_memory_low(&main, main.is_minimized().unwrap_or(false));
+                    let minimized = main.is_minimized().unwrap_or(false);
+                    set_webview_memory_low(&main, minimized);
+                    if minimized {
+                        cache::trim_and_flush_async(window.app_handle());
+                    }
                 }
             }
             _ => {}
@@ -5138,11 +4956,17 @@ pub fn run() {
             switch_youtube_music_account,
             remove_youtube_music_account,
             update_youtube_music_account_profile,
-            cache_get,
-            cache_set,
-            cache_stats,
-            cache_set_max_bytes,
-            cache_clear,
+            cache::cache_get,
+            cache::cache_get_meta,
+            cache::cache_set,
+            cache::cache_remove,
+            cache::cache_invalidate_prefix,
+            cache::cache_stats,
+            cache::cache_category_stats,
+            cache::cache_clear_category,
+            cache::cache_set_max_bytes,
+            cache::cache_trim_memory,
+            cache::cache_clear,
             local_audio_scan,
             local_audio_read,
             import_text_file,
@@ -5168,8 +4992,13 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             linux_media::update_linux_media_session
         ])
-        .run(context)
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                cache::trim_and_flush(app_handle);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -5182,7 +5011,7 @@ mod tests {
         load_superseded, LOAD_GENERATION, bytes_preview,
         YoutubeAccountStore, generate_slot_id, login_partition_directory_name,
         decode_slot_id_bytes, LEGACY_ACCOUNT_SLOT_ID,
-        enforce_cache_limit, is_public_http_target, load_settings_file, write_settings_file, SettingsMap,
+        is_public_http_target, load_settings_file, write_settings_file, SettingsMap,
     };
     use std::sync::atomic::Ordering;
     use super::audio::BufferReader;
@@ -5241,21 +5070,6 @@ mod tests {
         assert_eq!(load_settings_file(&path), first);
         std::fs::write(&path, b"").unwrap();
         assert_eq!(load_settings_file(&path), first);
-    }
-
-    #[test]
-    fn cache_eviction_drops_least_recently_used_first() {
-        let dir = scratch_dir("cache");
-        let now = std::time::SystemTime::now();
-        for (index, name) in ["old", "mid", "new"].iter().enumerate() {
-            let path = dir.join(format!("{name}.json"));
-            std::fs::write(&path, vec![b'x'; 100]).unwrap();
-            let age = std::time::Duration::from_secs(30 - index as u64 * 10);
-            std::fs::File::options().write(true).open(&path).unwrap().set_modified(now - age).unwrap();
-        }
-        assert_eq!(enforce_cache_limit(&dir, 1_000), 300, "under the cap nothing is evicted");
-        assert_eq!(enforce_cache_limit(&dir, 250), 200);
-        assert!(!dir.join("old.json").exists() && dir.join("mid.json").exists() && dir.join("new.json").exists());
     }
 
     #[test]

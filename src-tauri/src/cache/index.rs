@@ -134,10 +134,6 @@ impl CacheIndex {
         self.records.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
@@ -146,6 +142,7 @@ impl CacheIndex {
         self.dirty
     }
 
+    #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<&IndexRecord> {
         self.records.get(key)
     }
@@ -201,6 +198,18 @@ impl CacheIndex {
                 ),
             });
         }
+        // If another key collided on the same 64-bit disk filename hash, drop the displaced
+        // record so `total_bytes` matches the single `<hash>.json` file on disk.
+        let colliding_key = self
+            .records
+            .values()
+            .find(|existing| existing.key_hash == record.key_hash && existing.key != record.key)
+            .map(|existing| existing.key.clone());
+        if let Some(old_key) = colliding_key {
+            if let Some(displaced) = self.records.remove(&old_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(displaced.size_bytes);
+            }
+        }
         if let Some(previous) = self.records.insert(record.key.clone(), record.clone()) {
             self.total_bytes = self.total_bytes.saturating_sub(previous.size_bytes);
         }
@@ -218,8 +227,44 @@ impl CacheIndex {
         Some(removed)
     }
 
+    pub fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.records
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    pub fn keys_in_category(&self, category: &str) -> Vec<String> {
+        self.records
+            .values()
+            .filter(|record| record.category == category)
+            .map(|record| record.key.clone())
+            .collect()
+    }
+
+    pub fn category_totals(&self) -> Vec<(String, u64, usize)> {
+        let mut by_category: HashMap<String, (u64, usize)> = HashMap::new();
+        for record in self.records.values() {
+            let entry = by_category.entry(record.category.clone()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(record.size_bytes);
+            entry.1 += 1;
+        }
+        let mut items: Vec<(String, u64, usize)> = by_category
+            .into_iter()
+            .map(|(category, (bytes, count))| (category, bytes, count))
+            .collect();
+        items.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        items
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.records.shrink_to_fit();
+    }
+
     pub fn clear(&mut self) {
         self.records.clear();
+        self.records.shrink_to_fit();
         self.total_bytes = 0;
         self.dirty = true;
         self.generation = self.generation.wrapping_add(1);
