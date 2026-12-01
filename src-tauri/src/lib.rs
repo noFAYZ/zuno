@@ -44,6 +44,7 @@ mod windows_media;
 mod linux_media;
 
 mod audio;
+mod cache;
 mod process_memory;
 mod discord_rpc;
 mod equalizer;
