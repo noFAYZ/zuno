@@ -9,6 +9,7 @@ import {
 import { Switch } from "@/components/motion/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { RangeSlider } from "@/components/motion/range-slider";
+import { NewBadge } from "../components/NewBadge";
 import { setEqualizerEnabled, useEqualizerEnabled } from "../settings/equalizer";
 import { EqualizerPanel } from "../components/Equalizer";
 import {
@@ -375,11 +376,13 @@ function SettingRow({
   title,
   description,
   disabled,
+  isNew,
   children,
 }: {
   title: string;
   description?: ReactNode;
   disabled?: boolean;
+  isNew?: boolean;
   /** Receives the id of the row title so the control can point `aria-labelledby` at it. */
   children: (labelId: string) => ReactNode;
 }) {
@@ -392,8 +395,11 @@ function SettingRow({
       )}
     >
       <span className="flex min-w-0 flex-col gap-0.5">
-        <span id={labelId} className="text-sm font-medium text-foreground">
-          {title}
+        <span className="flex items-center gap-2">
+          <span id={labelId} className="text-sm font-medium text-foreground">
+            {title}
+          </span>
+          {isNew && <NewBadge />}
         </span>
         {description ? (
           <span className="text-sm text-muted-foreground">{description}</span>
@@ -496,15 +502,17 @@ function SettingToggle({
   checked,
   onCheckedChange,
   disabled,
+  isNew,
 }: {
   title: string;
   description?: ReactNode;
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   disabled?: boolean;
+  isNew?: boolean;
 }) {
   return (
-    <SettingRow title={title} description={description} disabled={disabled}>
+    <SettingRow title={title} description={description} disabled={disabled} isNew={isNew}>
       {(labelId) => (
         <Switch
           checked={checked}
@@ -1217,6 +1225,7 @@ export function SettingsPage({
 
             <SettingToggle
               title="Use Last.fm"
+              isNew
               description="Off hides every Last.fm button and setting, and stops scrobbling."
               checked={!lastFmHidden}
               onCheckedChange={(enabled) => setLastFmHidden(!enabled)}
@@ -1682,6 +1691,7 @@ export function SettingsPage({
 
             <SettingToggle
               title="Download songs you play often"
+              isNew
               description={`Saves a song for offline after ${AUTO_DOWNLOAD_PLAYS} plays. Progress shows on the downloads button.`}
               checked={autoDownload}
               onCheckedChange={setAutoDownload}
@@ -1711,7 +1721,11 @@ export function SettingsPage({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value={TRANSLATION_OFF}>Off</SelectItem>
-                    <SelectItem value={TRANSLATION_ROMANIZED}>Romanized</SelectItem>
+                    <SelectItem value={TRANSLATION_ROMANIZED} textValue="Romanized">
+                      <span className="flex items-center gap-2">
+                        Romanized <NewBadge />
+                      </span>
+                    </SelectItem>
                     {TRANSLATION_LANGUAGES.map((code) => (
                       <SelectItem key={code} value={code}>
                         {getLanguageLabel(code)}
@@ -1725,6 +1739,7 @@ export function SettingsPage({
 
             <SettingToggle
               title="Music video background"
+              isNew
               description="Plays the song's video, muted, behind the lyrics. Loads a second YouTube player, about 90 MB."
               checked={musicVideoEnabled}
               onCheckedChange={setMusicVideoEnabled}
@@ -1734,6 +1749,7 @@ export function SettingsPage({
               <>
                 <SettingToggle
                   title="Blur the video"
+                  isNew
                   description="Softens it into a backdrop. Off shows it sharp."
                   checked={musicVideoBlur}
                   onCheckedChange={setMusicVideoBlur}
@@ -1741,6 +1757,7 @@ export function SettingsPage({
 
                 <SettingRow
                   title="Video sync"
+                  isNew
                   description={`${musicVideoOffsetMs > 0 ? "+" : ""}${musicVideoOffsetMs} ms. Positive shows the video later than the sound.`}
                 >
                   {() => (
