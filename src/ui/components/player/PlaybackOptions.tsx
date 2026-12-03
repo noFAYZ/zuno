@@ -7,6 +7,7 @@ import { ClockIcon, SpeedIcon } from "@/ui/icons";
 import { playerController, usePlayerSelector } from "../../../player/playerStore";
 import { FloatingPanel } from "../FloatingPanel";
 import { MiniEqualizer } from "./MiniEqualizer";
+import { NewBadge } from "../NewBadge";
 import { isEqualizerFlat, useEqualizer, useEqualizerEnabled } from "../../settings/equalizer";
 import { useAudioEngineMode } from "../../settings/audioEngine";
 
@@ -154,7 +155,10 @@ export function PlaybackOptions() {
 
         {trackId !== null && (
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-foreground" id="speed-lock-label">Remember for this track</span>
+            <span className="flex items-center gap-2">
+              <span className="text-xs text-foreground" id="speed-lock-label">Remember for this track</span>
+              <NewBadge />
+            </span>
             <Switch
               checked={locked}
               onCheckedChange={(next) => {

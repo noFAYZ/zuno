@@ -96,11 +96,6 @@ const roundTrip = parseReleaseNote(RELEASE_NOTE_BODY)
   .join("");
 equal(roundTrip, RELEASE_NOTE_BODY, "parsing never drops or duplicates a character");
 
-check(
-  parseReleaseNote(RELEASE_NOTE_BODY).some((s) => s.kind === "link"),
-  "this release's note actually contains a link",
-);
-
 /* Emphasis. Added for the 1.3.0 note, which leads with a bulleted list of feature names — a
    `**` that silently rendered as literal asterisks would be visible to every user on update. */
 const bold = parseReleaseNote("Try **Gapless** today");

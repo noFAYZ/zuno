@@ -13,9 +13,7 @@ import { getAppSetting, setAppSetting } from "./appSettings";
  *   **Topic** — one line, in plain language, about what changed for the listener.
  *   ...one line per topic, four or so at most...
  *
- *   Report anything broken on GitHub, or come say hello at /r/ZunoMusic.
- *
- *   Thanks :)
+ * Community and promo cards sit below the note in `ReleaseNoteDialog`, not in this text.
  *
  * No opening paragraph. This dialog interrupts a launch nobody asked to have interrupted, so
  * it earns its place by being read in a glance — a lead-in is the first thing skipped, and it
@@ -23,15 +21,11 @@ import { getAppSetting, setAppSetting } from "./appSettings";
  */
 const SEEN_VERSION_KEY = "release-note-seen-version";
 
-export const RELEASE_NOTE_BODY = `**Offline** — downloads play with their artwork and no connection, and Zuno starts offline with your library intact.
-**Sound** — volume normalization, separate speed and pitch, a draw-your-own equaliser, and gapless with no pause.
-**Mini player** — Cassette, Vinyl and Y2K skins.
-**Library** — pinned playlists, remembered sort order, full-size covers, app zoom and settings search.
-**Fixes** — sped-up songs, Windows sign-in error 8, the Wayland crash on NVIDIA and lyrics memory spikes. Windows on ARM gets native builds.
-
-Report anything broken on GitHub, or come say hello at /r/ZunoMusic.
-
-Thanks :)`;
+export const RELEASE_NOTE_BODY = `**Music videos** — the song's video can play behind the lyrics.
+**Speed** — a proper speed slider, and speed and pitch can stick to a track.
+**Offline** — songs you play often save themselves, and Downloaded is in the sidebar.
+**Lyrics** — romanized lyrics, Persian translation and cleaner right-to-left text.
+**Fixes** — seeking from the Windows media overlay, failed downloads say why, Wayland on NVIDIA. Native audio is retired.`;
 
 export type ReleaseNoteSegment =
   | { kind: "text"; value: string }

@@ -395,6 +395,8 @@ export function SelectContent({ className, children }: SelectContentProps) {
 
 export interface SelectItemProps {
   value: string;
+  /** What the trigger shows when the children aren't plain text. */
+  textValue?: string;
   disabled?: boolean;
   className?: string;
   children: ReactNode;
@@ -402,6 +404,7 @@ export interface SelectItemProps {
 
 export function SelectItem({
   value,
+  textValue,
   disabled = false,
   className,
   children,
@@ -409,7 +412,7 @@ export function SelectItem({
   const ctx = useSelectContext("SelectItem");
   const { register, unregister } = ctx;
   const selected = ctx.value === value;
-  const label = typeof children === "string" ? children : value;
+  const label = textValue ?? (typeof children === "string" ? children : value);
 
   useLayoutEffect(() => {
     register(value, label);
