@@ -1,28 +1,25 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use super::entry::entry_path;
 use super::index::{CacheIndex, IndexRecord};
 
-#[derive(Debug, Default)]
-pub struct EvictionPlan {
-    pub keys_to_remove: Vec<String>,
-    pub paths_to_delete: Vec<PathBuf>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictionTarget {
+    pub key: String,
+    pub write_seq: u64,
 }
 
 /// Plans TTL-expired and LRU eviction from the in-memory `CacheIndex` without scanning disk.
 ///
-/// 1. Expired entries (`ttl_ms` elapsed) are removed first.
-/// 2. If `total_bytes` still exceeds `max_bytes`, least-recently-accessed entries are evicted
+/// 1. Expired entries (`ttl_ms` elapsed) are selected first.
+/// 2. If `total_bytes` still exceeds `max_bytes`, least-recently-accessed entries are selected
 ///    down to 90% of `max_bytes` so a full cache does not thrash on every subsequent write.
-pub fn plan_eviction(
-    index: &CacheIndex,
-    entries_dir: &Path,
-    max_bytes: u64,
-    now_ms: u64,
-) -> EvictionPlan {
-    let mut plan = EvictionPlan::default();
+///
+/// Callers must revalidate `write_seq` and remove entries under each key's stripe lock before
+/// deleting files so a concurrent `cache_set` cannot lose its newly written entry file.
+pub fn plan_eviction(index: &CacheIndex, max_bytes: u64, now_ms: u64) -> Vec<EvictionTarget> {
+    let mut targets = Vec::new();
     let mut removed_keys = HashSet::new();
     let mut remaining_bytes = index.total_bytes();
 
@@ -30,13 +27,15 @@ pub fn plan_eviction(
         if record.is_expired(now_ms) {
             removed_keys.insert(record.key.as_str());
             remaining_bytes = remaining_bytes.saturating_sub(record.size_bytes);
-            plan.keys_to_remove.push(record.key.clone());
-            plan.paths_to_delete.push(entry_path(entries_dir, &record.key));
+            targets.push(EvictionTarget {
+                key: record.key.clone(),
+                write_seq: record.write_seq,
+            });
         }
     }
 
     if remaining_bytes <= max_bytes {
-        return plan;
+        return targets;
     }
 
     let target_bytes = (max_bytes / 10).saturating_mul(9);
@@ -50,6 +49,7 @@ pub fn plan_eviction(
         left.last_accessed_ms
             .cmp(&right.last_accessed_ms)
             .then_with(|| left.updated_at_ms.cmp(&right.updated_at_ms))
+            .then_with(|| left.write_seq.cmp(&right.write_seq))
             .then_with(|| left.key.cmp(&right.key))
     });
 
@@ -58,22 +58,18 @@ pub fn plan_eviction(
             break;
         }
         remaining_bytes = remaining_bytes.saturating_sub(record.size_bytes);
-        plan.keys_to_remove.push(record.key.clone());
-        plan.paths_to_delete.push(entry_path(entries_dir, &record.key));
+        targets.push(EvictionTarget {
+            key: record.key.clone(),
+            write_seq: record.write_seq,
+        });
     }
 
-    plan
+    targets
 }
 
-/// Applies `plan` to the in-memory index (called briefly under the index lock).
-pub fn apply_eviction_plan(index: &mut CacheIndex, plan: &EvictionPlan) {
-    for key in &plan.keys_to_remove {
-        index.remove(key);
-    }
-}
-
-/// Removes evicted entry files on disk (called outside any index lock).
-pub fn delete_paths(paths: &[PathBuf]) {
+/// Removes entry files on disk. Callers MUST hold each target key's stripe lock and have
+/// already revalidated `write_seq` and removed the record from `CacheIndex`.
+pub fn delete_paths_under_stripe(paths: &[PathBuf]) {
     for path in paths {
         let _ = fs::remove_file(path);
     }
@@ -81,8 +77,10 @@ pub fn delete_paths(paths: &[PathBuf]) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
-    use crate::cache::entry::{write_entry_atomic, CacheEntry};
+    use crate::cache::entry::{entry_path, write_entry_atomic, CacheEntry};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("zuno-cache-evict-{name}-{}", std::process::id()));
@@ -114,6 +112,20 @@ mod tests {
         size
     }
 
+    fn apply_for_test(index: &mut CacheIndex, entries_dir: &Path, targets: &[EvictionTarget]) {
+        let mut paths = Vec::with_capacity(targets.len());
+        for target in targets {
+            if index
+                .get(&target.key)
+                .is_some_and(|record| record.write_seq == target.write_seq)
+            {
+                index.remove(&target.key);
+                paths.push(entry_path(entries_dir, &target.key));
+            }
+        }
+        delete_paths_under_stripe(&paths);
+    }
+
     #[test]
     fn eviction_drops_expired_entries_before_unexpired_lru_entries() {
         let dir = temp_dir("ttl-first");
@@ -126,11 +138,11 @@ mod tests {
         let s_valid = insert_entry(&mut index, &entries, "valid-older", 40, 9_500, 5_000, Some(10_000));
 
         // Budget fits only one entry: expired entry must go, valid entry must stay.
-        let plan = plan_eviction(&index, &entries, s_valid, 10_000);
-        assert_eq!(plan.keys_to_remove, vec!["expired-recent".to_string()]);
+        let targets = plan_eviction(&index, s_valid, 10_000);
+        let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, vec!["expired-recent"]);
 
-        apply_eviction_plan(&mut index, &plan);
-        delete_paths(&plan.paths_to_delete);
+        apply_for_test(&mut index, &entries, &targets);
 
         assert!(index.get("expired-recent").is_none());
         assert!(index.get("valid-older").is_some());
@@ -154,9 +166,8 @@ mod tests {
 
         // Max bytes smaller than total (s1+s2+s3), target 90% fits 1–2 entries depending on budget.
         let max_bytes = s2 + s3 - 1;
-        let plan = plan_eviction(&index, &entries, max_bytes, 4_000);
-        apply_eviction_plan(&mut index, &plan);
-        delete_paths(&plan.paths_to_delete);
+        let targets = plan_eviction(&index, max_bytes, 4_000);
+        apply_for_test(&mut index, &entries, &targets);
 
         assert!(index.get("k-oldest").is_none(), "coldest entry must be evicted");
         assert!(index.get("k-newest").is_some(), "warmest entry must survive");

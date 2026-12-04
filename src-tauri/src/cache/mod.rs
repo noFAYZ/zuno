@@ -3,6 +3,7 @@ pub mod eviction;
 pub mod index;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,7 @@ use self::entry::{
     entry_path, hash_content, hash_key, infer_category, read_entry, unique_temp_path,
     write_entry_atomic, CacheEntry, MAX_CACHE_KEY_BYTES,
 };
-use self::eviction::{apply_eviction_plan, delete_paths, plan_eviction};
+use self::eviction::{delete_paths_under_stripe, plan_eviction};
 use self::index::{CacheIndex, IndexRecord};
 
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -138,10 +139,96 @@ fn write_settings_atomic(settings_path: &Path, max_bytes: u64) -> Result<(), Com
     Ok(())
 }
 
+fn is_ttl_expired(updated_at_ms: u64, ttl_ms: Option<u64>, now_ms: u64) -> bool {
+    ttl_ms.is_some_and(|ttl| ttl > 0 && now_ms.saturating_sub(updated_at_ms) >= ttl)
+}
+
 impl CacheState {
+    fn stripe_index_for(&self, key: &str) -> usize {
+        (hash_key(key) as usize) % self.stripes.len()
+    }
+
     fn stripe_for(&self, key: &str) -> &Mutex<()> {
-        let idx = (hash_key(key) as usize) % self.stripes.len();
-        &self.stripes[idx]
+        &self.stripes[self.stripe_index_for(key)]
+    }
+
+    /// Removes and deletes `(key, expected_write_seq)` targets one stripe at a time in ascending
+    /// stripe order. Any key whose `write_seq` changed (rewritten concurrently) is skipped so
+    /// newly written entry files are never deleted behind the index's back.
+    fn remove_targets_sync(
+        &self,
+        root_dir: &Path,
+        entries_dir: &Path,
+        targets: impl IntoIterator<Item = (String, u64)>,
+    ) -> Result<(usize, bool), CommandError> {
+        let mut by_stripe: BTreeMap<usize, Vec<(String, u64)>> = BTreeMap::new();
+        for (key, write_seq) in targets {
+            by_stripe
+                .entry(self.stripe_index_for(&key))
+                .or_default()
+                .push((key, write_seq));
+        }
+
+        let mut removed_count = 0usize;
+        let mut skipped_rewritten = false;
+
+        for (stripe_idx, bucket) in by_stripe {
+            let _stripe = self.stripes[stripe_idx]
+                .lock()
+                .map_err(|_| cache_error("cache key lock unavailable"))?;
+
+            let paths_to_delete = self.with_inner(root_dir.to_path_buf(), |inner| {
+                let mut paths = Vec::new();
+                for (key, expected_seq) in bucket {
+                    match inner.index.get(&key) {
+                        Some(record) if record.write_seq == expected_seq => {
+                            if inner.index.remove(&key).is_some() {
+                                paths.push(entry_path(entries_dir, &key));
+                                removed_count += 1;
+                            }
+                        }
+                        Some(_) => {
+                            skipped_rewritten = true;
+                        }
+                        None => {}
+                    }
+                }
+                paths
+            })?;
+
+            delete_paths_under_stripe(&paths_to_delete);
+        }
+
+        Ok((removed_count, skipped_rewritten))
+    }
+
+    fn evict_to_budget_sync(
+        &self,
+        root_dir: &Path,
+        entries_dir: &Path,
+        budget_override: Option<u64>,
+        now_ms: u64,
+    ) -> Result<usize, CommandError> {
+        let mut total_removed = 0usize;
+        for _ in 0..3 {
+            let targets = self.with_inner(root_dir.to_path_buf(), |inner| {
+                let budget = budget_override.unwrap_or(inner.max_bytes);
+                plan_eviction(&inner.index, budget, now_ms)
+            })?;
+            if targets.is_empty() {
+                break;
+            }
+            let (removed, skipped_rewritten) = self.remove_targets_sync(
+                root_dir,
+                entries_dir,
+                targets.into_iter().map(|target| (target.key, target.write_seq)),
+            )?;
+            total_removed += removed;
+            if !skipped_rewritten || removed == 0 {
+                break;
+            }
+        }
+        Ok(total_removed)
     }
 
     fn ensure_initialized_for_root(&self, root_dir: PathBuf) -> Result<(PathBuf, PathBuf), CommandError> {
@@ -277,7 +364,21 @@ impl CacheState {
             .lock()
             .map_err(|_| cache_error("cache key lock unavailable"))?;
 
-        // Check index first when already warm, or read disk for self-healing.
+        // Fast expiry check in RAM so already-expired entries skip disk reads altogether.
+        let pre_expired = self.with_inner(root_dir.to_path_buf(), |inner| {
+            if inner.index.get(key).is_some_and(|r| r.is_expired(now_ms)) {
+                inner.index.remove(key);
+                true
+            } else {
+                false
+            }
+        })?;
+        if pre_expired {
+            let _ = fs::remove_file(&path);
+            return Ok(None);
+        }
+
+        // Check disk for payload and self-healing if the file is missing or corrupt.
         let disk_entry = read_entry(&path).filter(|entry| entry.key == key);
         let Some(entry) = disk_entry else {
             let _ = fs::remove_file(&path);
@@ -287,14 +388,28 @@ impl CacheState {
             return Ok(None);
         };
 
-        let meta = self.with_inner(root_dir.to_path_buf(), |inner| {
+        enum ReadOutcome {
+            Expired,
+            Hit(CacheEntryMeta, bool),
+        }
+
+        let outcome = self.with_inner(root_dir.to_path_buf(), |inner| {
+            let (authoritative_updated_at_ms, authoritative_ttl_ms) = match inner.index.get(key) {
+                Some(r) => (r.updated_at_ms, r.ttl_ms),
+                None => (entry.updated_at_ms, entry.ttl_ms),
+            };
+            if is_ttl_expired(authoritative_updated_at_ms, authoritative_ttl_ms, now_ms) {
+                inner.index.remove(key);
+                return ReadOutcome::Expired;
+            }
+
             let record = inner.index.record_access(key, now_ms).cloned();
             let (updated_at_ms, ttl_ms, category) = match record {
                 Some(r) => (r.updated_at_ms, r.ttl_ms, r.category),
                 None => (entry.updated_at_ms, entry.ttl_ms, entry.category.clone()),
             };
             let dirty = inner.index.is_dirty();
-            (
+            ReadOutcome::Hit(
                 CacheEntryMeta {
                     value: entry.value,
                     category,
@@ -305,7 +420,13 @@ impl CacheState {
             )
         })?;
 
-        Ok(Some(meta))
+        match outcome {
+            ReadOutcome::Expired => {
+                let _ = fs::remove_file(&path);
+                Ok(None)
+            }
+            ReadOutcome::Hit(meta, dirty) => Ok(Some((meta, dirty))),
+        }
     }
 
     fn set_entry_sync(
@@ -338,53 +459,59 @@ impl CacheState {
         let path = entry_path(&entries_dir, &key);
         let content_hash = hash_content(&value);
 
-        let _stripe = self
-            .stripe_for(&key)
-            .lock()
-            .map_err(|_| cache_error("cache key lock unavailable"))?;
+        {
+            let _stripe = self
+                .stripe_for(&key)
+                .lock()
+                .map_err(|_| cache_error("cache key lock unavailable"))?;
 
-        // Fast skip-write path: only skip if the backing `.json` file is actually present on disk.
-        if path.is_file() {
-            let skipped = self.with_inner(root_dir.to_path_buf(), |inner| {
-                inner
-                    .index
-                    .try_skip_write(&key, &resolved_category, content_hash, ttl_ms, now_ms)
-                    .is_some()
-            })?;
-            if skipped {
-                return Ok(CacheWriteResult { changed: false });
+            // Fast skip-write path: only skip if the backing `.json` file is actually present on disk.
+            if path.is_file() {
+                let skipped = self.with_inner(root_dir.to_path_buf(), |inner| {
+                    inner
+                        .index
+                        .try_skip_write(&key, &resolved_category, content_hash, ttl_ms, now_ms)
+                        .is_some()
+                })?;
+                if skipped {
+                    return Ok(CacheWriteResult { changed: false });
+                }
+            }
+
+            let entry = CacheEntry::new(key.clone(), value, Some(resolved_category), now_ms, ttl_ms);
+            let write_result = write_entry_atomic(&path, &entry);
+            match write_result {
+                Ok(size_bytes) => {
+                    self.with_inner(root_dir.to_path_buf(), |inner| {
+                        inner
+                            .index
+                            .upsert(IndexRecord::from_entry(&entry, size_bytes, now_ms))
+                    })??;
+                }
+                Err(first_error) => {
+                    // Release this key's stripe before acquiring eviction stripes, then re-acquire for retry.
+                    drop(_stripe);
+                    let half_budget = self.with_inner(root_dir.to_path_buf(), |inner| inner.max_bytes / 2)?;
+                    let reclaimed =
+                        self.evict_to_budget_sync(root_dir, &entries_dir, Some(half_budget), now_ms)?;
+                    if reclaimed == 0 {
+                        return Err(first_error);
+                    }
+                    let _retry_stripe = self
+                        .stripe_for(&key)
+                        .lock()
+                        .map_err(|_| cache_error("cache key lock unavailable"))?;
+                    let size_bytes = write_entry_atomic(&path, &entry)?;
+                    self.with_inner(root_dir.to_path_buf(), |inner| {
+                        inner
+                            .index
+                            .upsert(IndexRecord::from_entry(&entry, size_bytes, now_ms))
+                    })??;
+                }
             }
         }
 
-        let entry = CacheEntry::new(key.clone(), value, Some(resolved_category), now_ms, ttl_ms);
-        let size_bytes = match write_entry_atomic(&path, &entry) {
-            Ok(size) => size,
-            Err(first_error) => {
-                // On disk-full / transient write failure, evict stale/cold entries once and retry.
-                let reclaim_paths = self.with_inner(root_dir.to_path_buf(), |inner| {
-                    let target = inner.max_bytes / 2;
-                    let plan = plan_eviction(&inner.index, &inner.entries_dir, target, now_ms);
-                    apply_eviction_plan(&mut inner.index, &plan);
-                    plan.paths_to_delete
-                })?;
-                if reclaim_paths.is_empty() {
-                    return Err(first_error);
-                }
-                delete_paths(&reclaim_paths);
-                write_entry_atomic(&path, &entry)?
-            }
-        };
-
-        let paths_to_delete = self.with_inner(root_dir.to_path_buf(), |inner| {
-            inner
-                .index
-                .upsert(IndexRecord::from_entry(&entry, size_bytes, now_ms))?;
-            let plan = plan_eviction(&inner.index, &inner.entries_dir, inner.max_bytes, now_ms);
-            apply_eviction_plan(&mut inner.index, &plan);
-            Ok::<Vec<PathBuf>, CommandError>(plan.paths_to_delete)
-        })??;
-
-        delete_paths(&paths_to_delete);
+        self.evict_to_budget_sync(root_dir, &entries_dir, None, now_ms)?;
         Ok(CacheWriteResult { changed: true })
     }
 
@@ -411,19 +538,12 @@ impl CacheState {
         if prefix.is_empty() {
             return Ok(0);
         }
-        let paths = self.with_inner(root_dir.to_path_buf(), |inner| {
-            let keys = inner.index.keys_with_prefix(prefix);
-            let mut paths = Vec::with_capacity(keys.len());
-            for key in keys {
-                if inner.index.remove(&key).is_some() {
-                    paths.push(entry_path(&inner.entries_dir, &key));
-                }
-            }
-            paths
+        let (_, entries_dir) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
+        let targets = self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.index.targets_with_prefix(prefix)
         })?;
-        let count = paths.len();
-        delete_paths(&paths);
-        Ok(count)
+        let (removed, _) = self.remove_targets_sync(root_dir, &entries_dir, targets)?;
+        Ok(removed)
     }
 
     fn clear_category_sync(
@@ -431,22 +551,12 @@ impl CacheState {
         root_dir: &Path,
         category: &str,
     ) -> Result<CacheStats, CommandError> {
-        let (paths, stats) = self.with_inner(root_dir.to_path_buf(), |inner| {
-            let keys = inner.index.keys_in_category(category);
-            let mut paths = Vec::with_capacity(keys.len());
-            for key in keys {
-                if inner.index.remove(&key).is_some() {
-                    paths.push(entry_path(&inner.entries_dir, &key));
-                }
-            }
-            let stats = CacheStats {
-                max_bytes: inner.max_bytes,
-                used_bytes: inner.index.total_bytes(),
-                entry_count: inner.index.len(),
-            };
-            (paths, stats)
+        let (_, entries_dir) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
+        let targets = self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.index.targets_in_category(category)
         })?;
-        delete_paths(&paths);
+        let _ = self.remove_targets_sync(root_dir, &entries_dir, targets)?;
+        let stats = self.stats_sync(root_dir)?;
         let _ = self.flush_index_to_disk(root_dir);
         Ok(stats)
     }
@@ -480,28 +590,30 @@ impl CacheState {
         max_bytes: u64,
         now_ms: u64,
     ) -> Result<CacheStats, CommandError> {
-        let (_, _) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
+        let (_, entries_dir) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
         let settings_path = root_dir.join("settings.json");
         write_settings_atomic(&settings_path, max_bytes)?;
 
-        let (paths_to_delete, stats) = self.with_inner(root_dir.to_path_buf(), |inner| {
+        self.with_inner(root_dir.to_path_buf(), |inner| {
             inner.max_bytes = max_bytes;
-            let plan = plan_eviction(&inner.index, &inner.entries_dir, max_bytes, now_ms);
-            apply_eviction_plan(&mut inner.index, &plan);
-            let stats = CacheStats {
-                max_bytes: inner.max_bytes,
-                used_bytes: inner.index.total_bytes(),
-                entry_count: inner.index.len(),
-            };
-            (plan.paths_to_delete, stats)
         })?;
-
-        delete_paths(&paths_to_delete);
+        let _ = self.evict_to_budget_sync(root_dir, &entries_dir, Some(max_bytes), now_ms)?;
+        let stats = self.stats_sync(root_dir)?;
         let _ = self.flush_index_to_disk(root_dir);
         Ok(stats)
     }
 
     fn clear_all_sync(&self, root_dir: &Path) -> Result<CacheStats, CommandError> {
+        let (_, _) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
+        let mut stripe_guards = Vec::with_capacity(self.stripes.len());
+        for stripe in &self.stripes {
+            stripe_guards.push(
+                stripe
+                    .lock()
+                    .map_err(|_| cache_error("cache key lock unavailable"))?,
+            );
+        }
+
         let (entries_dir, stats) = self.with_inner(root_dir.to_path_buf(), |inner| {
             inner.index.clear();
             let stats = CacheStats {
@@ -518,6 +630,8 @@ impl CacheState {
         }
         fs::create_dir_all(&entries_dir)
             .map_err(|error| cache_error(format!("cache directory creation failed: {error}")))?;
+        drop(stripe_guards);
+
         let _ = self.flush_index_to_disk(root_dir);
         Ok(stats)
     }
@@ -883,6 +997,109 @@ mod tests {
         let stats = store2.stats_sync(&root).unwrap();
         assert_eq!(stats.max_bytes, 128 * 1024 * 1024);
         assert_eq!(stats.entry_count, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn get_misses_and_removes_expired_entries_while_honoring_skip_write_refresh() {
+        let root = temp_root("ttl-expiry-read");
+        let store = CacheState::default();
+        let key = "youtube-music:track:v1:ttl";
+        let payload = r#"{"id":"ttl"}"#;
+
+        store
+            .set_entry_sync(&root, key.into(), payload.into(), None, Some(5_000), 1_000)
+            .unwrap();
+        let path = entry_path(&root.join("entries"), key);
+        assert!(path.is_file());
+
+        // Still valid right before TTL deadline.
+        assert!(store.get_entry_meta_sync(&root, key, 5_999).unwrap().is_some());
+
+        // Skip-write bumps updated_at_ms to 2_000 in RAM without rewriting disk `.json`.
+        let skipped = store
+            .set_entry_sync(&root, key.into(), payload.into(), None, Some(5_000), 2_000)
+            .unwrap();
+        assert!(!skipped.changed);
+
+        // At 6_000 (disk timestamp 1_000 + 5_000 would be expired, RAM 2_000 + 5_000 is valid).
+        assert!(store.get_entry_meta_sync(&root, key, 6_000).unwrap().is_some());
+
+        // At 7_000 RAM TTL also elapsed -> must miss and remove both index record and file.
+        assert!(store.get_entry_meta_sync(&root, key, 7_000).unwrap().is_none());
+        assert!(!path.exists(), "expired entry file must be deleted on read");
+        assert_eq!(store.stats_sync(&root).unwrap().entry_count, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eviction_does_not_delete_concurrently_rewritten_entries() {
+        let root = temp_root("concurrent-evict");
+        let store = CacheState::default();
+        let key = "youtube-music:playlist-tracks:v6:PLhot";
+        let entries_dir = root.join("entries");
+
+        store
+            .set_entry_sync(&root, key.into(), r#"["old"]"#.into(), None, None, 1_000)
+            .unwrap();
+        let old_seq = store
+            .with_inner(root.clone(), |inner| inner.index.get(key).unwrap().write_seq)
+            .unwrap();
+
+        // Simulate a concurrent cache_set advancing `write_seq` after planning eviction.
+        store
+            .set_entry_sync(&root, key.into(), r#"["new"]"#.into(), None, None, 2_000)
+            .unwrap();
+
+        let (removed, skipped) = store
+            .remove_targets_sync(&root, &entries_dir, vec![(key.to_string(), old_seq)])
+            .unwrap();
+        assert_eq!(removed, 0);
+        assert!(skipped);
+
+        let path = entry_path(&entries_dir, key);
+        assert!(path.is_file(), "rewritten entry file must not be deleted");
+        let (meta, _) = store
+            .get_entry_meta_sync(&root, key, 3_000)
+            .unwrap()
+            .expect("rewritten entry must remain readable");
+        assert_eq!(meta.value, r#"["new"]"#);
+
+        // Concurrent tight-budget writes vs rewrites must keep index and disk 100% consistent.
+        store.set_max_bytes_sync(&root, 400, 3_500).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..40 {
+                    let payload = format!(r#"{{"rev":{i},"pad":"{}"}}"#, "a".repeat(80));
+                    store
+                        .set_entry_sync(&root, key.into(), payload, None, None, 4_000 + i)
+                        .unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for i in 0..40 {
+                    let cold_key = format!("youtube-music:search:v3:{i}");
+                    let payload = format!(r#"{{"idx":{i},"pad":"{}"}}"#, "b".repeat(80));
+                    store
+                        .set_entry_sync(&root, cold_key, payload, None, None, 4_000 + i)
+                        .unwrap();
+                }
+            });
+        });
+
+        let keys_in_index: Vec<String> = store
+            .with_inner(root.clone(), |inner| {
+                inner.index.iter().map(|r| r.key.clone()).collect()
+            })
+            .unwrap();
+        for indexed_key in keys_in_index {
+            assert!(
+                entry_path(&entries_dir, &indexed_key).is_file(),
+                "every indexed key ({indexed_key}) must still exist on disk"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -28,6 +28,8 @@ pub struct IndexRecord {
     pub last_accessed_ms: u64,
     pub ttl_ms: Option<u64>,
     pub content_hash: u64,
+    /// In-memory monotonic write sequence used to detect concurrent rewrites during eviction.
+    pub write_seq: u64,
 }
 
 impl IndexRecord {
@@ -41,6 +43,7 @@ impl IndexRecord {
             last_accessed_ms,
             ttl_ms: entry.ttl_ms,
             content_hash: entry.resolved_content_hash(),
+            write_seq: 0,
         }
     }
 
@@ -57,6 +60,7 @@ pub struct CacheIndex {
     total_bytes: u64,
     dirty: bool,
     generation: u64,
+    next_write_seq: u64,
 }
 
 impl CacheIndex {
@@ -142,9 +146,16 @@ impl CacheIndex {
         self.dirty
     }
 
-    #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<&IndexRecord> {
         self.records.get(key)
+    }
+
+    fn alloc_write_seq(&mut self) -> u64 {
+        self.next_write_seq = self.next_write_seq.wrapping_add(1);
+        if self.next_write_seq == 0 {
+            self.next_write_seq = 1;
+        }
+        self.next_write_seq
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &IndexRecord> {
@@ -172,19 +183,25 @@ impl CacheIndex {
         ttl_ms: Option<u64>,
         now_ms: u64,
     ) -> Option<IndexRecord> {
-        let record = self.records.get_mut(key)?;
-        if record.content_hash != content_hash || record.category != category {
+        let should_skip = self
+            .records
+            .get(key)
+            .is_some_and(|r| r.content_hash == content_hash && r.category == category);
+        if !should_skip {
             return None;
         }
+        let write_seq = self.alloc_write_seq();
+        let record = self.records.get_mut(key)?;
         record.updated_at_ms = now_ms;
         record.last_accessed_ms = now_ms;
         record.ttl_ms = ttl_ms;
+        record.write_seq = write_seq;
         self.dirty = true;
         self.generation = self.generation.wrapping_add(1);
         Some(record.clone())
     }
 
-    pub fn upsert(&mut self, record: IndexRecord) -> Result<(), CommandError> {
+    pub fn upsert(&mut self, mut record: IndexRecord) -> Result<(), CommandError> {
         if record.key.is_empty() || record.key.len() > MAX_INDEX_KEY_BYTES {
             return Err(CommandError {
                 message: format!("cache key length out of bounds ({} bytes)", record.key.len()),
@@ -198,6 +215,7 @@ impl CacheIndex {
                 ),
             });
         }
+        record.write_seq = self.alloc_write_seq();
         // If another key collided on the same 64-bit disk filename hash, drop the displaced
         // record so `total_bytes` matches the single `<hash>.json` file on disk.
         let colliding_key = self
@@ -227,19 +245,19 @@ impl CacheIndex {
         Some(removed)
     }
 
-    pub fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+    pub fn targets_with_prefix(&self, prefix: &str) -> Vec<(String, u64)> {
         self.records
-            .keys()
-            .filter(|key| key.starts_with(prefix))
-            .cloned()
+            .values()
+            .filter(|record| record.key.starts_with(prefix))
+            .map(|record| (record.key.clone(), record.write_seq))
             .collect()
     }
 
-    pub fn keys_in_category(&self, category: &str) -> Vec<String> {
+    pub fn targets_in_category(&self, category: &str) -> Vec<(String, u64)> {
         self.records
             .values()
             .filter(|record| record.category == category)
-            .map(|record| record.key.clone())
+            .map(|record| (record.key.clone(), record.write_seq))
             .collect()
     }
 
@@ -391,6 +409,7 @@ impl CacheIndex {
                 last_accessed_ms,
                 ttl_ms,
                 content_hash,
+                write_seq: 0,
             })?;
         }
 
@@ -676,6 +695,7 @@ mod tests {
                 last_accessed_ms: 1,
                 ttl_ms: None,
                 content_hash: 1,
+                write_seq: 0,
             })
             .unwrap_err();
         assert!(err.message.contains("out of bounds"));
