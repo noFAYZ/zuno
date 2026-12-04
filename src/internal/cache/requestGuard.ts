@@ -1,5 +1,15 @@
 export type RequestPriority = "foreground" | "background";
 
+export class RateLimitCooldownError extends Error {
+  readonly remainingMs: number;
+
+  constructor(remainingMs: number) {
+    super(`YouTube request guard is rate-limited for ${remainingMs}ms.`);
+    this.name = "RateLimitCooldownError";
+    this.remainingMs = remainingMs;
+  }
+}
+
 export interface RequestGuardOptions {
   maxConcurrent?: number;
   maxBackgroundConcurrent?: number;
@@ -11,6 +21,7 @@ export interface RequestGuardOptions {
 interface QueuedTask {
   priority: RequestPriority;
   run: () => void;
+  reject: (reason?: unknown) => void;
 }
 
 const DEFAULT_MAX_CONCURRENT = 4;
@@ -52,6 +63,7 @@ export class RequestGuard {
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private rateLimitedUntilMs = 0;
   private consecutiveRateLimits = 0;
+  private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: RequestGuardOptions = {}) {
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
@@ -105,12 +117,25 @@ export class RequestGuard {
     }
 
     this.rateLimitedUntilMs = Math.max(this.rateLimitedUntilMs, nowMs + delayMs);
-    return this.rateLimitedUntilMs - nowMs;
+    const remainingMs = this.rateLimitedUntilMs - nowMs;
+
+    // Drop any queued background refreshes immediately instead of holding stale bursts in memory.
+    for (let idx = this.queue.length - 1; idx >= 0; idx -= 1) {
+      if (this.queue[idx].priority === "background") {
+        const [dropped] = this.queue.splice(idx, 1);
+        dropped.reject(new RateLimitCooldownError(remainingMs));
+      }
+    }
+
+    this.scheduleCooldownDrain(remainingMs);
+    return remainingMs;
   }
 
   recordSuccess(): void {
     this.consecutiveRateLimits = 0;
     this.rateLimitedUntilMs = 0;
+    this.clearCooldownTimer();
+    this.drainQueue();
   }
 
   getInFlightCount(): number {
@@ -153,8 +178,17 @@ export class RequestGuard {
    * Acquires a foreground/background concurrency slot at the network-dispatch boundary without
    * key deduplication (for individual HTTP fetches, retries, and continuation pages).
    */
-  schedule<T>(task: () => Promise<T>, options: { priority?: RequestPriority } = {}): Promise<T> {
+  schedule<T>(
+    task: () => Promise<T>,
+    options: { priority?: RequestPriority; waitOnRateLimit?: boolean } = {},
+  ): Promise<T> {
     const priority: RequestPriority = options.priority ?? "foreground";
+    const remainingMs = this.getRateLimitRemainingMs();
+    if (remainingMs > 0) {
+      if (priority === "background" || options.waitOnRateLimit === false) {
+        return Promise.reject(new RateLimitCooldownError(remainingMs));
+      }
+    }
     return this.enqueue(priority, task);
   }
 
@@ -165,7 +199,7 @@ export class RequestGuard {
   run<T>(
     dedupeKey: string,
     task: () => Promise<T>,
-    options: { priority?: RequestPriority } = {},
+    options: { priority?: RequestPriority; waitOnRateLimit?: boolean } = {},
   ): Promise<T> {
     return this.dedupe(dedupeKey, () => this.schedule(task, options));
   }
@@ -173,6 +207,16 @@ export class RequestGuard {
   reset(): void {
     this.rateLimitedUntilMs = 0;
     this.consecutiveRateLimits = 0;
+    this.clearCooldownTimer();
+    this.drainQueue();
+  }
+
+  /** Exposed so deterministic clock tests can flush deferred tasks after advancing `now()`. */
+  flushCooldownIfReady(): void {
+    if (!this.isRateLimited()) {
+      this.clearCooldownTimer();
+      this.drainQueue();
+    }
   }
 
   private enqueue<T>(priority: RequestPriority, task: () => Promise<T>): Promise<T> {
@@ -214,7 +258,7 @@ export class RequestGuard {
         return;
       }
 
-      const queued: QueuedTask = { priority, run: execute };
+      const queued: QueuedTask = { priority, run: execute, reject };
       if (priority === "foreground") {
         // Keep foreground interactions ahead of queued background SWR refreshes.
         const firstBackgroundIdx = this.queue.findIndex((item) => item.priority === "background");
@@ -226,10 +270,16 @@ export class RequestGuard {
       } else {
         this.queue.push(queued);
       }
+
+      const remainingMs = this.getRateLimitRemainingMs();
+      if (remainingMs > 0) {
+        this.scheduleCooldownDrain(remainingMs);
+      }
     });
   }
 
   private canStart(priority: RequestPriority): boolean {
+    if (this.isRateLimited()) return false;
     if (this.activeTotal >= this.maxConcurrent) return false;
     if (priority === "background" && this.activeBackground >= this.maxBackgroundConcurrent) {
       return false;
@@ -237,7 +287,29 @@ export class RequestGuard {
     return true;
   }
 
+  private scheduleCooldownDrain(delayMs: number): void {
+    this.clearCooldownTimer();
+    if (this.queue.length === 0 || delayMs <= 0) return;
+    this.cooldownTimer = setTimeout(() => {
+      this.cooldownTimer = null;
+      const remaining = this.getRateLimitRemainingMs();
+      if (remaining > 0) {
+        this.scheduleCooldownDrain(remaining);
+        return;
+      }
+      this.drainQueue();
+    }, delayMs);
+  }
+
+  private clearCooldownTimer(): void {
+    if (this.cooldownTimer !== null) {
+      clearTimeout(this.cooldownTimer);
+      this.cooldownTimer = null;
+    }
+  }
+
   private drainQueue(): void {
+    if (this.isRateLimited()) return;
     let idx = 0;
     while (idx < this.queue.length && this.activeTotal < this.maxConcurrent) {
       const candidate = this.queue[idx];
@@ -247,6 +319,9 @@ export class RequestGuard {
       }
       this.queue.splice(idx, 1);
       candidate.run();
+    }
+    if (this.queue.length === 0) {
+      this.clearCooldownTimer();
     }
   }
 }

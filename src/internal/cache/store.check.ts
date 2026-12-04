@@ -165,6 +165,75 @@ async function main() {
   const acctEpoch = store.getKeyEpoch(acctKey);
   store.bumpPrefixEpoch("acct:a:");
   equal(store.isKeyEpochCurrent(acctKey, acctEpoch), false, "prefix bump invalidates matching key epoch");
+
+  // 5. In-flight backend.set outliving a mutation epoch & deferred getMeta privacy race.
+  const gatedBackend: CacheBackend = { ...mem.backend };
+  const raceStore = new CacheStore(gatedBackend, () => fakeNow, { registerWithGlobalTrim: false });
+  const raceKey = "acct:a:youtube-music:playlist-tracks:v7:PLrace";
+  const staleEpoch = raceStore.getKeyEpoch(raceKey);
+
+  // Hold the first backend.set in flight while a mutation starts, completes, and queues new data.
+  let releaseStaleSet!: () => void;
+  const setWait = new Promise<void>((r) => {
+    releaseStaleSet = r;
+  });
+  gatedBackend.set = async (key, value, category, ttlMs) => {
+    await setWait;
+    gatedBackend.set = mem.backend.set.bind(mem.backend);
+    return mem.backend.set(key, value, category, ttlMs);
+  };
+  const staleWritePromise = raceStore.setJson(
+    raceKey,
+    [{ id: "stale-in-flight" }],
+    { expectedEpoch: staleEpoch },
+  );
+  await Promise.resolve();
+
+  const finishRaceMutation = raceStore.beginKeyMutation(raceKey);
+  finishRaceMutation();
+  const mutationWritePromise = raceStore.setJson(raceKey, [{ id: "confirmed-mutation" }]);
+
+  releaseStaleSet();
+  const [staleAccepted, mutationAccepted] = await Promise.all([
+    staleWritePromise,
+    mutationWritePromise,
+  ]);
+  equal(staleAccepted, false, "in-flight stale write outliving mutation epoch must report false");
+  equal(mutationAccepted, true, "queued mutation write succeeds");
+  equal(
+    JSON.stringify(await raceStore.getJson(raceKey)),
+    JSON.stringify([{ id: "confirmed-mutation" }]),
+    "confirmed mutation data survives stale in-flight write",
+  );
+
+  // Deferred getMeta race: disabling search caching while read is pending must return miss.
+  const deferredSearchKey = "acct:a:youtube-music:search:v1:shoegaze";
+  await raceStore.setSearchBrowseCachingEnabled(true);
+  await raceStore.setJson(deferredSearchKey, ["song-1"]);
+  // Clear memo so next read hits backend.getMeta.
+  await raceStore.trimMemory({ aggressive: true });
+
+  let getMetaEntered = false;
+  let releaseGetMeta!: () => void;
+  const getMetaWait = new Promise<void>((r) => {
+    releaseGetMeta = r;
+  });
+  gatedBackend.getMeta = async (key, allowExpired) => {
+    getMetaEntered = true;
+    const snapshot = await mem.backend.getMeta(key, allowExpired);
+    await getMetaWait;
+    return snapshot;
+  };
+
+  const pendingRead = raceStore.getEntryWithMeta<string[]>(deferredSearchKey);
+  await Promise.resolve();
+  equal(getMetaEntered, true, "deferred read entered backend.getMeta");
+  await raceStore.setSearchBrowseCachingEnabled(false);
+  releaseGetMeta();
+
+  const raceReadResult = await pendingRead;
+  equal(raceReadResult.status, "miss", "deferred read after privacy disable must miss");
+  equal(raceReadResult.value, null, "deferred read after privacy disable must not return payload");
 }
 
 await main();

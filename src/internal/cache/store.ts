@@ -99,6 +99,7 @@ export class CacheStore {
   private readonly keyEpochs = new Map<string, number>();
   private readonly prefixEpochs = new Map<string, number>();
   private readonly activeKeyMutations = new Map<string, number>();
+  private readonly keyWriteQueues = new Map<string, Promise<void>>();
   private globalEpoch = 1;
   private epochSeq = 1;
   private profile: CacheSyncProfile = "balanced";
@@ -269,10 +270,16 @@ export class CacheStore {
       }
     }
 
+    const readCategoryEpoch = this.categoryEpochs.get(category) ?? 0;
+
     try {
       // Non-destructive read keeps expired payloads intact for offline / stale-if-error fallback.
       const meta = await this.backend.getMeta(key, true);
-      if (!meta) {
+      if (
+        !meta
+        || this.disabledCategories.has(category)
+        || (this.categoryEpochs.get(category) ?? 0) !== readCategoryEpoch
+      ) {
         return {
           value: null,
           status: "miss",
@@ -351,15 +358,21 @@ export class CacheStore {
       return false;
     }
 
-    // Re-check synchronously right before IPC in case state changed while serializing.
-    if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
-      return false;
-    }
+    return this.enqueueKeyWrite(key, async () => {
+      // Re-check inside the per-key serial queue in case state changed while queued or serializing.
+      if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
+        return false;
+      }
 
-    try {
-      const result = await this.backend.set(key, serialized, category, ttlMs);
-      // Only update the in-memory memo if no concurrent mutation/privacy toggle invalidated this key.
-      if (!this.disabledCategories.has(category) && this.isKeyEpochCurrent(key, writeEpoch, category)) {
+      try {
+        const result = await this.backend.set(key, serialized, category, ttlMs);
+        // If a mutation or privacy toggle invalidated this key while `backend.set` was in flight,
+        // roll back the stale disk write inside the serial queue before any later write runs.
+        if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
+          await this.backend.remove(key).catch(() => false);
+          this.memo.delete(key);
+          return false;
+        }
         this.memo.set(key, {
           value,
           category,
@@ -367,23 +380,38 @@ export class CacheStore {
           retentionExpired: false,
           byteWeight: serialized.length * 2,
         });
+        return result.changed;
+      } catch (error) {
+        logCacheFailure("cache.set failed", key, category, error);
+        return false;
       }
-      return result.changed;
-    } catch (error) {
-      logCacheFailure("cache.set failed", key, category, error);
-      return false;
-    }
+    });
   }
 
   async removeKey(key: string): Promise<boolean> {
     const category = inferCacheCategory(key);
     this.bumpKeyEpoch(key);
-    try {
-      return await this.backend.remove(key);
-    } catch (error) {
-      logCacheFailure("cache.remove failed", key, category, error);
-      return false;
-    }
+    return this.enqueueKeyWrite(key, async () => {
+      try {
+        return await this.backend.remove(key);
+      } catch (error) {
+        logCacheFailure("cache.remove failed", key, category, error);
+        return false;
+      }
+    });
+  }
+
+  private enqueueKeyWrite<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.keyWriteQueues.get(key) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.then(() => undefined, () => undefined);
+    this.keyWriteQueues.set(key, tail);
+    void tail.finally(() => {
+      if (this.keyWriteQueues.get(key) === tail) {
+        this.keyWriteQueues.delete(key);
+      }
+    });
+    return run;
   }
 
   async invalidatePrefix(prefix: string): Promise<number> {
@@ -427,7 +455,9 @@ export class CacheStore {
   }
 
   async trimMemory(options: { aggressive?: boolean } = {}): Promise<void> {
-    trimAllRegisteredMemoryCaches(options.aggressive ?? false);
+    const aggressive = options.aggressive ?? false;
+    this.memo.trim(aggressive);
+    trimAllRegisteredMemoryCaches(aggressive);
     try {
       await this.backend.trimMemory();
     } catch (error) {

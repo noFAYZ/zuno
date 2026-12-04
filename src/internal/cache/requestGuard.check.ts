@@ -1,6 +1,6 @@
 export {};
 
-import { parseRetryAfterMs, RequestGuard } from "./requestGuard";
+import { parseRetryAfterMs, RateLimitCooldownError, RequestGuard } from "./requestGuard";
 
 function check(condition: boolean, message: string): void {
   if (!condition) throw new Error(`FAILED: ${message}`);
@@ -112,6 +112,53 @@ async function main() {
   step2.resolve("p2");
   equal(JSON.stringify(await Promise.all([opA, opB])), JSON.stringify(["p1+p2", "p1+p2"]), "dedupe + schedule compose cleanly");
   equal(transportCalls, 2, "transport ran twice across pages for one deduped operation");
+
+  // Rate-limit cooldown blocks queued/new background work and defers queued foreground work.
+  const active1 = deferred<void>();
+  const active2 = deferred<void>();
+  let bgRan = false;
+  let fgRan = false;
+  const slot1 = guard.schedule(() => active1.promise, { priority: "foreground" });
+  const slot2 = guard.schedule(() => active2.promise, { priority: "foreground" });
+  const queuedBg = guard.schedule(async () => {
+    bgRan = true;
+  }, { priority: "background" });
+  const queuedFg = guard.schedule(async () => {
+    fgRan = true;
+  }, { priority: "foreground" });
+
+  // Active slot 1 reports 429; queued background rejects immediately, queued foreground stays held.
+  guard.recordRateLimit(8_000);
+  let bgCooldownRejected = false;
+  try {
+    await queuedBg;
+  } catch (error) {
+    bgCooldownRejected = error instanceof RateLimitCooldownError;
+  }
+  equal(bgCooldownRejected, true, "queued background task rejected on 429 cooldown");
+  equal(bgRan, false, "queued background task never dispatched");
+
+  // Even after active slots free up, queued foreground task must NOT dispatch during cooldown.
+  active1.resolve();
+  active2.resolve();
+  await Promise.all([slot1, slot2]);
+  await Promise.resolve();
+  equal(fgRan, false, "queued foreground task blocked during rate-limit cooldown");
+
+  // New background requests also reject fast during cooldown.
+  let newBgRejected = false;
+  try {
+    await guard.schedule(async () => {}, { priority: "background" });
+  } catch (error) {
+    newBgRejected = error instanceof RateLimitCooldownError;
+  }
+  equal(newBgRejected, true, "new background task rejected during cooldown");
+
+  // Once cooldown expires, queued foreground task dispatches cleanly.
+  fakeNow += 8_000;
+  guard.flushCooldownIfReady();
+  await queuedFg;
+  equal(fgRan, true, "queued foreground task dispatches once cooldown expires");
 }
 
 await main();

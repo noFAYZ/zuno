@@ -99,6 +99,7 @@ pub struct CacheState {
     inner: Mutex<Option<CacheInner>>,
     init_lock: Mutex<()>,
     flush_lock: Mutex<()>,
+    settings_lock: Mutex<()>,
     stripes: Vec<Mutex<()>>,
     flush_scheduled: AtomicBool,
 }
@@ -113,6 +114,7 @@ impl Default for CacheState {
             inner: Mutex::new(None),
             init_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
+            settings_lock: Mutex::new(()),
             stripes,
             flush_scheduled: AtomicBool::new(false),
         }
@@ -689,18 +691,25 @@ impl CacheState {
             .filter(|c| !c.is_empty())
             .collect();
 
-        let (max_bytes, to_clear) = self.with_inner(root_dir.to_path_buf(), |inner| {
-            let mut changed_disabled = Vec::new();
-            for category in &normalized {
-                inner.bump_category_generation(category);
-                changed_disabled.push(category.clone());
-            }
-            inner.disabled_categories = normalized.clone();
-            (inner.max_bytes, changed_disabled)
-        })?;
+        let to_clear = {
+            let _settings_guard = self
+                .settings_lock
+                .lock()
+                .map_err(|_| cache_error("cache settings lock unavailable"))?;
+            let (max_bytes, to_clear) = self.with_inner(root_dir.to_path_buf(), |inner| {
+                let mut changed_disabled = Vec::new();
+                for category in &normalized {
+                    inner.bump_category_generation(category);
+                    changed_disabled.push(category.clone());
+                }
+                inner.disabled_categories = normalized.clone();
+                (inner.max_bytes, changed_disabled)
+            })?;
 
-        let settings_path = root_dir.join("settings.json");
-        write_settings_atomic(&settings_path, max_bytes, &normalized)?;
+            let settings_path = root_dir.join("settings.json");
+            write_settings_atomic(&settings_path, max_bytes, &normalized)?;
+            to_clear
+        };
 
         for category in to_clear {
             let _ = self.clear_category_sync(root_dir, &category)?;
@@ -739,15 +748,18 @@ impl CacheState {
         now_ms: u64,
     ) -> Result<CacheStats, CommandError> {
         let (_, entries_dir) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
-        let settings_path = root_dir.join("settings.json");
-        let disabled_categories = self.with_inner(root_dir.to_path_buf(), |inner| {
-            inner.disabled_categories.clone()
-        })?;
-        write_settings_atomic(&settings_path, max_bytes, &disabled_categories)?;
-
-        self.with_inner(root_dir.to_path_buf(), |inner| {
-            inner.max_bytes = max_bytes;
-        })?;
+        {
+            let _settings_guard = self
+                .settings_lock
+                .lock()
+                .map_err(|_| cache_error("cache settings lock unavailable"))?;
+            let disabled_categories = self.with_inner(root_dir.to_path_buf(), |inner| {
+                inner.max_bytes = max_bytes;
+                inner.disabled_categories.clone()
+            })?;
+            let settings_path = root_dir.join("settings.json");
+            write_settings_atomic(&settings_path, max_bytes, &disabled_categories)?;
+        }
         let _ = self.evict_to_budget_sync(root_dir, &entries_dir, Some(max_bytes), now_ms)?;
         let stats = self.stats_sync(root_dir)?;
         let _ = self.flush_index_to_disk(root_dir);
@@ -1267,6 +1279,35 @@ mod tests {
             .set_entry_sync(&root, "acct:a:youtube-music:browse:v1:home".into(), "{}".into(), Some("browse".into()), None, 400)
             .unwrap();
         assert!(!still_blocked.changed);
+
+        // Concurrent max_bytes and disabled_categories updates must never drop either persisted setting.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..25u64 {
+                    reopened
+                        .set_max_bytes_sync(&root, (128 + i) * 1024 * 1024, 500 + i)
+                        .unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for i in 0..25 {
+                    let cats = if i % 2 == 0 {
+                        vec!["search".into(), "browse".into()]
+                    } else {
+                        vec!["search".into()]
+                    };
+                    reopened.set_disabled_categories_sync(&root, cats).unwrap();
+                }
+            });
+        });
+
+        let expected_disabled = reopened
+            .with_inner(root.clone(), |inner| inner.disabled_categories.clone())
+            .unwrap();
+        let expected_max = reopened.stats_sync(&root).unwrap().max_bytes;
+        let (disk_max, disk_disabled) = read_settings_from_disk(&root.join("settings.json"));
+        assert_eq!(disk_max, expected_max);
+        assert_eq!(disk_disabled, expected_disabled);
 
         let _ = fs::remove_dir_all(&root);
     }
