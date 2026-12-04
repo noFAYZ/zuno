@@ -1,59 +1,71 @@
-import { invoke } from "@tauri-apps/api/core";
 import { clearArtworkCache } from "./artworkCache";
-import { logInternalWarn } from "./logging";
+import { cacheStore } from "./cache/store";
+import type { CacheReadOptions, CacheStats, CacheWriteOptions } from "./cache/types";
 
-export const DEFAULT_CACHE_SIZE_GB = 4;
+export * from "./cache/types";
+export * from "./cache/policy";
+export * from "./cache/boundedMemoryMap";
+export * from "./cache/invalidationBus";
+export * from "./cache/requestGuard";
+export {
+  CacheStore,
+  cacheStore,
+  createTauriCacheBackend,
+  DEFAULT_CACHE_SIZE_GB,
+  DEFAULT_CACHE_SIZE_MB,
+  setCacheLowMemoryMode,
+} from "./cache/store";
+export type { CacheBackend } from "./cache/store";
 
-export interface CacheStats {
-  maxBytes: number;
-  usedBytes: number;
-  entryCount: number;
+export function getCachedJson<T>(key: string, options?: CacheReadOptions): Promise<T | null> {
+  return cacheStore.getJson<T>(key, options);
 }
 
-interface CacheWriteResult {
-  changed: boolean;
+export function getCacheEntryWithMeta<T>(key: string, options?: CacheReadOptions) {
+  return cacheStore.getEntryWithMeta<T>(key, options);
 }
 
-export async function getCachedJson<T>(key: string): Promise<T | null> {
-  try {
-    const value = await invoke<string | null>("cache_get", { key });
-    return value === null ? null : JSON.parse(value) as T;
-  } catch (error) {
-    logInternalWarn("cache.get failed", {
-      key,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
+export function setCachedJson<T>(
+  key: string,
+  value: T,
+  options?: CacheWriteOptions,
+): Promise<boolean> {
+  return cacheStore.setJson<T>(key, value, options);
 }
 
-export async function setCachedJson<T>(key: string, value: T): Promise<boolean> {
-  try {
-    const result = await invoke<CacheWriteResult>("cache_set", {
-      key,
-      value: JSON.stringify(value),
-    });
-    return result.changed;
-  } catch (error) {
-    logInternalWarn("cache.set failed", {
-      key,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return false;
-  }
+export function removeCachedKey(key: string): Promise<boolean> {
+  return cacheStore.removeKey(key);
+}
+
+export function invalidateCachePrefix(prefix: string): Promise<number> {
+  return cacheStore.invalidatePrefix(prefix);
+}
+
+export function clearCacheCategory(
+  category: Parameters<typeof cacheStore.clearCategory>[0],
+): Promise<CacheStats> {
+  return cacheStore.clearCategory(category);
 }
 
 export function getCacheStats(): Promise<CacheStats> {
-  return invoke<CacheStats>("cache_stats");
+  return cacheStore.getStats();
+}
+
+export function getCacheCategoryStats() {
+  return cacheStore.getCategoryStats();
 }
 
 export function setCacheMaxBytes(maxBytes: number): Promise<CacheStats> {
-  return invoke<CacheStats>("cache_set_max_bytes", { maxBytes });
+  return cacheStore.setMaxBytes(maxBytes);
+}
+
+export function trimCacheMemory(options?: { aggressive?: boolean }): Promise<void> {
+  return cacheStore.trimMemory(options);
 }
 
 export function clearCache(): Promise<CacheStats> {
   // The in-memory artwork map holds object URLs; clearing the on-disk cache without it
   // would leave the UI serving blobs the user just asked to delete.
   clearArtworkCache();
-  return invoke<CacheStats>("cache_clear");
+  return cacheStore.clearAll();
 }

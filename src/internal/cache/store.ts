@@ -1,0 +1,446 @@
+import { invoke } from "@tauri-apps/api/core";
+import { logInternalWarn } from "../logging";
+import { BoundedMemoryMap, clearAllRegisteredMemoryCaches, registerMemoryCache, setRegisteredMemoryCachesLowMemoryMode, trimAllRegisteredMemoryCaches } from "./boundedMemoryMap";
+import { emitCacheInvalidation } from "./invalidationBus";
+import { classifyFreshness, getCachePolicy, inferCacheCategory, isSensitivePrivacyCategory } from "./policy";
+import { youtubeRequestGuard } from "./requestGuard";
+import type {
+  CacheCategory,
+  CacheEntryMeta,
+  CacheReadOptions,
+  CacheReadResult,
+  CacheStats,
+  CacheSyncProfile,
+  CacheWriteOptions,
+  CacheWriteResult,
+  CategoryCacheStats,
+} from "./types";
+
+export const DEFAULT_CACHE_SIZE_MB = 512;
+export const DEFAULT_CACHE_SIZE_GB = 0.5;
+const DEFAULT_MEMO_MAX_ENTRIES = 16;
+const DEFAULT_MEMO_MAX_BYTES = 4 * 1024 * 1024;
+
+export interface CacheBackend {
+  getMeta(key: string, allowExpired: boolean): Promise<CacheEntryMeta | null>;
+  set(key: string, value: string, category: string, ttlMs: number | null): Promise<CacheWriteResult>;
+  remove(key: string): Promise<boolean>;
+  invalidatePrefix(prefix: string): Promise<number>;
+  stats(): Promise<CacheStats>;
+  categoryStats(): Promise<CategoryCacheStats[]>;
+  clearCategory(category: string): Promise<CacheStats>;
+  setDisabledCategories(categories: string[]): Promise<CacheStats>;
+  setMaxBytes(maxBytes: number): Promise<CacheStats>;
+  trimMemory(): Promise<void>;
+  clearAll(): Promise<CacheStats>;
+}
+
+function logCacheFailure(action: string, key: string, category: CacheCategory, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  if (isSensitivePrivacyCategory(category)) {
+    logInternalWarn(action, { category, keyRedacted: true, error: message });
+    return;
+  }
+  logInternalWarn(action, { category, key, error: message });
+}
+
+export function createTauriCacheBackend(): CacheBackend {
+  return {
+    getMeta(key, allowExpired) {
+      return invoke<CacheEntryMeta | null>("cache_get_meta", { key, allowExpired });
+    },
+    set(key, value, category, ttlMs) {
+      return invoke<CacheWriteResult>("cache_set", { key, value, category, ttlMs });
+    },
+    remove(key) {
+      return invoke<boolean>("cache_remove", { key });
+    },
+    invalidatePrefix(prefix) {
+      return invoke<number>("cache_invalidate_prefix", { prefix });
+    },
+    stats() {
+      return invoke<CacheStats>("cache_stats");
+    },
+    categoryStats() {
+      return invoke<CategoryCacheStats[]>("cache_category_stats");
+    },
+    clearCategory(category) {
+      return invoke<CacheStats>("cache_clear_category", { category });
+    },
+    setDisabledCategories(categories) {
+      return invoke<CacheStats>("cache_set_disabled_categories", { categories });
+    },
+    setMaxBytes(maxBytes) {
+      return invoke<CacheStats>("cache_set_max_bytes", { maxBytes });
+    },
+    trimMemory() {
+      return invoke<void>("cache_trim_memory");
+    },
+    clearAll() {
+      return invoke<CacheStats>("cache_clear");
+    },
+  };
+}
+
+interface MemoEntry {
+  value: unknown;
+  category: CacheCategory;
+  updatedAtMs: number;
+  retentionExpired: boolean;
+  byteWeight: number;
+}
+
+export class CacheStore {
+  private readonly backend: CacheBackend;
+  private readonly now: () => number;
+  private readonly memo: BoundedMemoryMap<MemoEntry>;
+  private readonly disabledCategories = new Set<CacheCategory>();
+  private readonly categoryEpochs = new Map<CacheCategory, number>();
+  private readonly keyEpochs = new Map<string, number>();
+  private readonly prefixEpochs = new Map<string, number>();
+  private readonly activeKeyMutations = new Map<string, number>();
+  private globalEpoch = 1;
+  private epochSeq = 1;
+  private profile: CacheSyncProfile = "balanced";
+
+  constructor(
+    backend: CacheBackend = createTauriCacheBackend(),
+    now: () => number = () => Date.now(),
+    options: { registerWithGlobalTrim?: boolean } = {},
+  ) {
+    this.backend = backend;
+    this.now = now;
+    this.memo = new BoundedMemoryMap<MemoEntry>({
+      maxEntries: DEFAULT_MEMO_MAX_ENTRIES,
+      maxWeight: DEFAULT_MEMO_MAX_BYTES,
+      estimateWeight: (entry) => entry.byteWeight,
+      lowMemoryMaxEntries: 0,
+      lowMemoryMaxWeight: 0,
+    });
+    if (options.registerWithGlobalTrim !== false) {
+      registerMemoryCache(this.memo);
+    }
+  }
+
+  getSyncProfile(): CacheSyncProfile {
+    return this.profile;
+  }
+
+  setSyncProfile(profile: CacheSyncProfile): void {
+    this.profile = profile;
+  }
+
+  isCategoryDisabled(category: CacheCategory): boolean {
+    return this.disabledCategories.has(category);
+  }
+
+  getDisabledCategories(): CacheCategory[] {
+    return [...this.disabledCategories];
+  }
+
+  getKeyEpoch(key: string, category = inferCacheCategory(key)): number {
+    let highest = Math.max(
+      this.globalEpoch,
+      this.categoryEpochs.get(category) ?? 0,
+      this.keyEpochs.get(key) ?? 0,
+    );
+    for (const [prefix, epoch] of this.prefixEpochs) {
+      if (epoch > highest && key.startsWith(prefix)) {
+        highest = epoch;
+      }
+    }
+    return highest;
+  }
+
+  isKeyEpochCurrent(key: string, expectedEpoch: number, category = inferCacheCategory(key)): boolean {
+    if ((this.activeKeyMutations.get(key) ?? 0) > 0) {
+      return false;
+    }
+    return this.getKeyEpoch(key, category) === expectedEpoch;
+  }
+
+  bumpKeyEpoch(key: string): number {
+    const next = ++this.epochSeq;
+    this.keyEpochs.set(key, next);
+    this.memo.delete(key);
+    return next;
+  }
+
+  /**
+   * Marks a mutation in progress for `key` and bumps its epoch immediately. Any refresh started
+   * before OR during the mutation fails `isKeyEpochCurrent` while the mutation is active and
+   * again once `endKeyMutation` bumps the epoch upon completion.
+   */
+  beginKeyMutation(key: string): () => void {
+    const currentCount = this.activeKeyMutations.get(key) ?? 0;
+    this.activeKeyMutations.set(key, currentCount + 1);
+    this.bumpKeyEpoch(key);
+
+    let finished = false;
+    return () => {
+      if (finished) return;
+      finished = true;
+      const remaining = (this.activeKeyMutations.get(key) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.activeKeyMutations.delete(key);
+      } else {
+        this.activeKeyMutations.set(key, remaining);
+      }
+      this.bumpKeyEpoch(key);
+    };
+  }
+
+  bumpPrefixEpoch(prefix: string): number {
+    const next = ++this.epochSeq;
+    this.prefixEpochs.set(prefix, next);
+    this.memo.deleteByPrefix(prefix);
+    return next;
+  }
+
+  bumpCategoryEpoch(category: CacheCategory): number {
+    const next = ++this.epochSeq;
+    this.categoryEpochs.set(category, next);
+    this.memo.deleteWhere((_key, entry) => entry.category === category);
+    return next;
+  }
+
+  bumpAllEpochs(): number {
+    const next = ++this.epochSeq;
+    this.globalEpoch = next;
+    this.memo.clear();
+    return next;
+  }
+
+  async setDisabledCategories(categories: CacheCategory[]): Promise<CacheStats> {
+    const nextSet = new Set(categories);
+    this.disabledCategories.clear();
+    for (const category of nextSet) {
+      this.disabledCategories.add(category);
+      this.bumpCategoryEpoch(category);
+    }
+    const stats = await this.backend.setDisabledCategories([...nextSet]);
+    for (const category of nextSet) {
+      emitCacheInvalidation({ type: "category", category }, "privacy", this.now());
+    }
+    return stats;
+  }
+
+  async setSearchBrowseCachingEnabled(enabled: boolean): Promise<CacheStats> {
+    const remaining: CacheCategory[] = [...this.disabledCategories].filter(
+      (cat) => cat !== "search" && cat !== "browse",
+    );
+    if (!enabled) {
+      remaining.push("search", "browse");
+    }
+    return this.setDisabledCategories(remaining);
+  }
+
+  async getEntryWithMeta<T>(
+    key: string,
+    options: CacheReadOptions = {},
+  ): Promise<CacheReadResult<T>> {
+    const category = options.category ?? inferCacheCategory(key);
+    if (this.disabledCategories.has(category)) {
+      return {
+        value: null,
+        status: "miss",
+        updatedAtMs: null,
+        category,
+        retentionExpired: false,
+      };
+    }
+
+    const policy = getCachePolicy(category, options.profile ?? this.profile);
+    const nowMs = this.now();
+
+    if (!options.forceRefresh) {
+      const memoHit = this.memo.get(key);
+      if (memoHit) {
+        const status = classifyFreshness(memoHit.updatedAtMs, memoHit.retentionExpired, policy, nowMs);
+        if (status !== "retention-expired" || options.allowRetentionExpiredFallback) {
+          return {
+            value: memoHit.value as T,
+            status,
+            updatedAtMs: memoHit.updatedAtMs,
+            category,
+            retentionExpired: status === "retention-expired",
+          };
+        }
+      }
+    }
+
+    try {
+      // Non-destructive read keeps expired payloads intact for offline / stale-if-error fallback.
+      const meta = await this.backend.getMeta(key, true);
+      if (!meta) {
+        return {
+          value: null,
+          status: "miss",
+          updatedAtMs: null,
+          category,
+          retentionExpired: false,
+        };
+      }
+
+      const parsed = JSON.parse(meta.value) as T;
+      const status = classifyFreshness(meta.updatedAtMs, meta.retentionExpired, policy, this.now());
+      const retentionExpired = status === "retention-expired";
+
+      if (!retentionExpired) {
+        this.memo.set(key, {
+          value: parsed,
+          category,
+          updatedAtMs: meta.updatedAtMs,
+          retentionExpired: false,
+          byteWeight: meta.value.length * 2,
+        });
+      }
+
+      return {
+        value: parsed,
+        status,
+        updatedAtMs: meta.updatedAtMs,
+        category,
+        retentionExpired,
+      };
+    } catch (error) {
+      logCacheFailure("cache.get failed", key, category, error);
+      if (error instanceof SyntaxError) {
+        void this.removeKey(key);
+      }
+      return {
+        value: null,
+        status: "miss",
+        updatedAtMs: null,
+        category,
+        retentionExpired: false,
+      };
+    }
+  }
+
+  async getJson<T>(key: string, options: CacheReadOptions = {}): Promise<T | null> {
+    const result = await this.getEntryWithMeta<T>(key, options);
+    if (result.value === null) return null;
+    if (result.status === "fresh") return result.value;
+    if (result.status === "stale" && options.allowStale !== false) return result.value;
+    if (result.status === "retention-expired" && options.allowRetentionExpiredFallback) {
+      return result.value;
+    }
+    return null;
+  }
+
+  async setJson<T>(key: string, value: T, options: CacheWriteOptions = {}): Promise<boolean> {
+    const category = options.category ?? inferCacheCategory(key);
+    if (this.disabledCategories.has(category)) {
+      return false;
+    }
+
+    if (options.expectedEpoch !== undefined && !this.isKeyEpochCurrent(key, options.expectedEpoch, category)) {
+      return false;
+    }
+
+    const writeEpoch = options.expectedEpoch ?? this.getKeyEpoch(key, category);
+    const policy = getCachePolicy(category, options.profile ?? this.profile);
+    const ttlMs = options.retentionTtlMs !== undefined ? options.retentionTtlMs : policy.retentionTtlMs;
+
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(value);
+    } catch (error) {
+      logCacheFailure("cache.serialize failed", key, category, error);
+      return false;
+    }
+
+    // Re-check synchronously right before IPC in case state changed while serializing.
+    if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
+      return false;
+    }
+
+    try {
+      const result = await this.backend.set(key, serialized, category, ttlMs);
+      // Only update the in-memory memo if no concurrent mutation/privacy toggle invalidated this key.
+      if (!this.disabledCategories.has(category) && this.isKeyEpochCurrent(key, writeEpoch, category)) {
+        this.memo.set(key, {
+          value,
+          category,
+          updatedAtMs: this.now(),
+          retentionExpired: false,
+          byteWeight: serialized.length * 2,
+        });
+      }
+      return result.changed;
+    } catch (error) {
+      logCacheFailure("cache.set failed", key, category, error);
+      return false;
+    }
+  }
+
+  async removeKey(key: string): Promise<boolean> {
+    const category = inferCacheCategory(key);
+    this.bumpKeyEpoch(key);
+    try {
+      return await this.backend.remove(key);
+    } catch (error) {
+      logCacheFailure("cache.remove failed", key, category, error);
+      return false;
+    }
+  }
+
+  async invalidatePrefix(prefix: string): Promise<number> {
+    this.bumpPrefixEpoch(prefix);
+    try {
+      return await this.backend.invalidatePrefix(prefix);
+    } catch (error) {
+      logInternalWarn("cache.invalidatePrefix failed", {
+        prefixRedacted: prefix.includes("search"),
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return 0;
+    }
+  }
+
+  async clearCategory(category: CacheCategory): Promise<CacheStats> {
+    this.bumpCategoryEpoch(category);
+    const stats = await this.backend.clearCategory(category);
+    emitCacheInvalidation({ type: "category", category }, "clear", this.now());
+    return stats;
+  }
+
+  getStats(): Promise<CacheStats> {
+    return this.backend.stats();
+  }
+
+  getCategoryStats(): Promise<CategoryCacheStats[]> {
+    return this.backend.categoryStats();
+  }
+
+  setMaxBytes(maxBytes: number): Promise<CacheStats> {
+    return this.backend.setMaxBytes(maxBytes);
+  }
+
+  async clearAll(): Promise<CacheStats> {
+    this.bumpAllEpochs();
+    clearAllRegisteredMemoryCaches();
+    const stats = await this.backend.clearAll();
+    emitCacheInvalidation({ type: "all" }, "clear", this.now());
+    return stats;
+  }
+
+  async trimMemory(options: { aggressive?: boolean } = {}): Promise<void> {
+    trimAllRegisteredMemoryCaches(options.aggressive ?? false);
+    try {
+      await this.backend.trimMemory();
+    } catch (error) {
+      logInternalWarn("cache.trimMemory failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
+
+export const cacheStore = new CacheStore();
+
+export function setCacheLowMemoryMode(enabled: boolean): void {
+  setRegisteredMemoryCachesLowMemoryMode(enabled);
+  youtubeRequestGuard.setLowPowerMode(enabled);
+}

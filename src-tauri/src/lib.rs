@@ -4964,6 +4964,7 @@ pub fn run() {
             cache::cache_stats,
             cache::cache_category_stats,
             cache::cache_clear_category,
+            cache::cache_set_disabled_categories,
             cache::cache_set_max_bytes,
             cache::cache_trim_memory,
             cache::cache_clear,

@@ -3,7 +3,7 @@ pub mod eviction;
 pub mod index;
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,8 @@ const STRIPE_COUNT: usize = 64;
 #[serde(rename_all = "camelCase")]
 pub struct CacheSettings {
     pub max_bytes: u64,
+    #[serde(default)]
+    pub disabled_categories: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -59,13 +61,32 @@ pub struct CacheEntryMeta {
     pub category: String,
     pub updated_at_ms: u64,
     pub ttl_ms: Option<u64>,
+    pub retention_expired: bool,
 }
 
 struct CacheInner {
     root_dir: PathBuf,
     entries_dir: PathBuf,
     max_bytes: u64,
+    disabled_categories: HashSet<String>,
+    write_generation: u64,
+    category_generations: HashMap<String, u64>,
     index: CacheIndex,
+}
+
+impl CacheInner {
+    fn category_generation(&self, category: &str) -> u64 {
+        self.category_generations.get(category).copied().unwrap_or(0)
+    }
+
+    fn bump_category_generation(&mut self, category: &str) {
+        let next = self.category_generation(category).wrapping_add(1);
+        self.category_generations.insert(category.to_string(), next);
+    }
+
+    fn bump_write_generation(&mut self) {
+        self.write_generation = self.write_generation.wrapping_add(1);
+    }
 }
 
 /// Process-wide cache coordinator.
@@ -111,20 +132,44 @@ fn cache_root(app: &AppHandle) -> Result<PathBuf, CommandError> {
         .map_err(|error| cache_error(format!("cache directory unavailable: {error}")))
 }
 
-fn read_max_bytes_from_disk(settings_path: &Path) -> u64 {
-    fs::read(settings_path)
+fn read_settings_from_disk(settings_path: &Path) -> (u64, HashSet<String>) {
+    let parsed = fs::read(settings_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<CacheSettings>(&bytes).ok())
-        .map_or(DEFAULT_CACHE_MAX_BYTES, |settings| settings.max_bytes)
+        .and_then(|bytes| serde_json::from_slice::<CacheSettings>(&bytes).ok());
+    match parsed {
+        Some(settings) => {
+            let disabled = settings
+                .disabled_categories
+                .into_iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            (settings.max_bytes, disabled)
+        }
+        None => (DEFAULT_CACHE_MAX_BYTES, HashSet::new()),
+    }
 }
 
-fn write_settings_atomic(settings_path: &Path, max_bytes: u64) -> Result<(), CommandError> {
+fn write_settings_atomic(
+    settings_path: &Path,
+    max_bytes: u64,
+    disabled_categories: &HashSet<String>,
+) -> Result<(), CommandError> {
     if let Some(parent) = settings_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| cache_error(format!("directory creation failed: {error}")))?;
     }
-    let bytes = serde_json::to_vec(&CacheSettings { max_bytes })
-        .map_err(|error| cache_error(format!("serialization failed: {error}")))?;
+    let sorted_disabled: Vec<String> = disabled_categories
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let bytes = serde_json::to_vec(&CacheSettings {
+        max_bytes,
+        disabled_categories: sorted_disabled,
+    })
+    .map_err(|error| cache_error(format!("serialization failed: {error}")))?;
     let temp_path = unique_temp_path(settings_path);
     if let Err(error) = fs::write(&temp_path, bytes) {
         let _ = fs::remove_file(&temp_path);
@@ -259,7 +304,7 @@ impl CacheState {
 
         let entries_dir = root_dir.join("entries");
         let settings_path = root_dir.join("settings.json");
-        let max_bytes = read_max_bytes_from_disk(&settings_path);
+        let (max_bytes, disabled_categories) = read_settings_from_disk(&settings_path);
         let index = CacheIndex::load_or_rebuild(&root_dir, &entries_dir, unix_millis());
 
         let mut guard = self
@@ -270,6 +315,9 @@ impl CacheState {
             root_dir,
             entries_dir,
             max_bytes,
+            disabled_categories,
+            write_generation: 0,
+            category_generations: HashMap::new(),
             index,
         });
         Ok((inner.root_dir.clone(), inner.entries_dir.clone()))
@@ -351,6 +399,7 @@ impl CacheState {
         root_dir: &Path,
         key: &str,
         now_ms: u64,
+        allow_expired: bool,
     ) -> Result<Option<(CacheEntryMeta, bool)>, CommandError> {
         if key.is_empty() || key.len() > MAX_CACHE_KEY_BYTES {
             return Ok(None);
@@ -364,21 +413,23 @@ impl CacheState {
             .lock()
             .map_err(|_| cache_error("cache key lock unavailable"))?;
 
-        // Fast expiry check in RAM so already-expired entries skip disk reads altogether.
-        let pre_expired = self.with_inner(root_dir.to_path_buf(), |inner| {
-            if inner.index.get(key).is_some_and(|r| r.is_expired(now_ms)) {
-                inner.index.remove(key);
-                true
-            } else {
-                false
+        // Fast expiry check in RAM when destructive expiry is requested so expired reads skip disk I/O.
+        if !allow_expired {
+            let pre_expired = self.with_inner(root_dir.to_path_buf(), |inner| {
+                if inner.index.get(key).is_some_and(|r| r.is_expired(now_ms)) {
+                    inner.index.remove(key);
+                    true
+                } else {
+                    false
+                }
+            })?;
+            if pre_expired {
+                let _ = fs::remove_file(&path);
+                return Ok(None);
             }
-        })?;
-        if pre_expired {
-            let _ = fs::remove_file(&path);
-            return Ok(None);
         }
 
-        // Check disk for payload and self-healing if the file is missing or corrupt.
+        // Check disk for payload and self-heal if the file is missing or corrupt.
         let disk_entry = read_entry(&path).filter(|entry| entry.key == key);
         let Some(entry) = disk_entry else {
             let _ = fs::remove_file(&path);
@@ -398,7 +449,9 @@ impl CacheState {
                 Some(r) => (r.updated_at_ms, r.ttl_ms),
                 None => (entry.updated_at_ms, entry.ttl_ms),
             };
-            if is_ttl_expired(authoritative_updated_at_ms, authoritative_ttl_ms, now_ms) {
+            let retention_expired =
+                is_ttl_expired(authoritative_updated_at_ms, authoritative_ttl_ms, now_ms);
+            if retention_expired && !allow_expired {
                 inner.index.remove(key);
                 return ReadOutcome::Expired;
             }
@@ -415,6 +468,7 @@ impl CacheState {
                     category,
                     updated_at_ms,
                     ttl_ms,
+                    retention_expired,
                 },
                 dirty,
             )
@@ -427,6 +481,35 @@ impl CacheState {
             }
             ReadOutcome::Hit(meta, dirty) => Ok(Some((meta, dirty))),
         }
+    }
+
+    fn commit_written_entry(
+        &self,
+        root_dir: &Path,
+        path: &Path,
+        entry: &CacheEntry,
+        size_bytes: u64,
+        expected_write_gen: u64,
+        expected_cat_gen: u64,
+        now_ms: u64,
+    ) -> Result<bool, CommandError> {
+        let committed = self.with_inner(root_dir.to_path_buf(), |inner| {
+            if inner.disabled_categories.contains(&entry.category)
+                || inner.write_generation != expected_write_gen
+                || inner.category_generation(&entry.category) != expected_cat_gen
+            {
+                return Ok(false);
+            }
+            inner
+                .index
+                .upsert(IndexRecord::from_entry(entry, size_bytes, now_ms))
+                .map(|()| true)
+        })??;
+
+        if !committed {
+            let _ = fs::remove_file(path);
+        }
+        Ok(committed)
     }
 
     fn set_entry_sync(
@@ -459,39 +542,55 @@ impl CacheState {
         let path = entry_path(&entries_dir, &key);
         let content_hash = hash_content(&value);
 
-        {
+        enum PreWriteCheck {
+            BlockedOrSkipped,
+            Proceed { write_gen: u64, cat_gen: u64 },
+        }
+
+        let committed = {
             let _stripe = self
                 .stripe_for(&key)
                 .lock()
                 .map_err(|_| cache_error("cache key lock unavailable"))?;
 
-            // Fast skip-write path: only skip if the backing `.json` file is actually present on disk.
-            if path.is_file() {
-                let skipped = self.with_inner(root_dir.to_path_buf(), |inner| {
-                    inner
+            let check = self.with_inner(root_dir.to_path_buf(), |inner| {
+                if inner.disabled_categories.contains(&resolved_category) {
+                    return PreWriteCheck::BlockedOrSkipped;
+                }
+                if path.is_file()
+                    && inner
                         .index
                         .try_skip_write(&key, &resolved_category, content_hash, ttl_ms, now_ms)
                         .is_some()
-                })?;
-                if skipped {
-                    return Ok(CacheWriteResult { changed: false });
+                {
+                    return PreWriteCheck::BlockedOrSkipped;
                 }
-            }
+                PreWriteCheck::Proceed {
+                    write_gen: inner.write_generation,
+                    cat_gen: inner.category_generation(&resolved_category),
+                }
+            })?;
+
+            let PreWriteCheck::Proceed { write_gen, cat_gen } = check else {
+                return Ok(CacheWriteResult { changed: false });
+            };
 
             let entry = CacheEntry::new(key.clone(), value, Some(resolved_category), now_ms, ttl_ms);
-            let write_result = write_entry_atomic(&path, &entry);
-            match write_result {
-                Ok(size_bytes) => {
-                    self.with_inner(root_dir.to_path_buf(), |inner| {
-                        inner
-                            .index
-                            .upsert(IndexRecord::from_entry(&entry, size_bytes, now_ms))
-                    })??;
-                }
+            match write_entry_atomic(&path, &entry) {
+                Ok(size_bytes) => self.commit_written_entry(
+                    root_dir,
+                    &path,
+                    &entry,
+                    size_bytes,
+                    write_gen,
+                    cat_gen,
+                    now_ms,
+                )?,
                 Err(first_error) => {
                     // Release this key's stripe before acquiring eviction stripes, then re-acquire for retry.
                     drop(_stripe);
-                    let half_budget = self.with_inner(root_dir.to_path_buf(), |inner| inner.max_bytes / 2)?;
+                    let half_budget =
+                        self.with_inner(root_dir.to_path_buf(), |inner| inner.max_bytes / 2)?;
                     let reclaimed =
                         self.evict_to_budget_sync(root_dir, &entries_dir, Some(half_budget), now_ms)?;
                     if reclaimed == 0 {
@@ -501,14 +600,31 @@ impl CacheState {
                         .stripe_for(&key)
                         .lock()
                         .map_err(|_| cache_error("cache key lock unavailable"))?;
+                    // Re-check gate before spending disk I/O on retry.
+                    let still_allowed = self.with_inner(root_dir.to_path_buf(), |inner| {
+                        !inner.disabled_categories.contains(&entry.category)
+                            && inner.write_generation == write_gen
+                            && inner.category_generation(&entry.category) == cat_gen
+                    })?;
+                    if !still_allowed {
+                        return Ok(CacheWriteResult { changed: false });
+                    }
                     let size_bytes = write_entry_atomic(&path, &entry)?;
-                    self.with_inner(root_dir.to_path_buf(), |inner| {
-                        inner
-                            .index
-                            .upsert(IndexRecord::from_entry(&entry, size_bytes, now_ms))
-                    })??;
+                    self.commit_written_entry(
+                        root_dir,
+                        &path,
+                        &entry,
+                        size_bytes,
+                        write_gen,
+                        cat_gen,
+                        now_ms,
+                    )?
                 }
             }
+        };
+
+        if !committed {
+            return Ok(CacheWriteResult { changed: false });
         }
 
         self.evict_to_budget_sync(root_dir, &entries_dir, None, now_ms)?;
@@ -553,12 +669,44 @@ impl CacheState {
     ) -> Result<CacheStats, CommandError> {
         let (_, entries_dir) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
         let targets = self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.bump_category_generation(category);
             inner.index.targets_in_category(category)
         })?;
         let _ = self.remove_targets_sync(root_dir, &entries_dir, targets)?;
         let stats = self.stats_sync(root_dir)?;
         let _ = self.flush_index_to_disk(root_dir);
         Ok(stats)
+    }
+
+    fn set_disabled_categories_sync(
+        &self,
+        root_dir: &Path,
+        categories: Vec<String>,
+    ) -> Result<CacheStats, CommandError> {
+        let normalized: HashSet<String> = categories
+            .into_iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+
+        let (max_bytes, to_clear) = self.with_inner(root_dir.to_path_buf(), |inner| {
+            let mut changed_disabled = Vec::new();
+            for category in &normalized {
+                inner.bump_category_generation(category);
+                changed_disabled.push(category.clone());
+            }
+            inner.disabled_categories = normalized.clone();
+            (inner.max_bytes, changed_disabled)
+        })?;
+
+        let settings_path = root_dir.join("settings.json");
+        write_settings_atomic(&settings_path, max_bytes, &normalized)?;
+
+        for category in to_clear {
+            let _ = self.clear_category_sync(root_dir, &category)?;
+        }
+
+        self.stats_sync(root_dir)
     }
 
     fn stats_sync(&self, root_dir: &Path) -> Result<CacheStats, CommandError> {
@@ -592,7 +740,10 @@ impl CacheState {
     ) -> Result<CacheStats, CommandError> {
         let (_, entries_dir) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
         let settings_path = root_dir.join("settings.json");
-        write_settings_atomic(&settings_path, max_bytes)?;
+        let disabled_categories = self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.disabled_categories.clone()
+        })?;
+        write_settings_atomic(&settings_path, max_bytes, &disabled_categories)?;
 
         self.with_inner(root_dir.to_path_buf(), |inner| {
             inner.max_bytes = max_bytes;
@@ -615,6 +766,7 @@ impl CacheState {
         }
 
         let (entries_dir, stats) = self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.bump_write_generation();
             inner.index.clear();
             let stats = CacheStats {
                 max_bytes: inner.max_bytes,
@@ -679,7 +831,7 @@ pub async fn cache_get(
     let store = Arc::clone(&state);
     let root_for_flush = root_dir.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        store.get_entry_meta_sync(&root_dir, &key, unix_millis())
+        store.get_entry_meta_sync(&root_dir, &key, unix_millis(), false)
     })
     .await
     .map_err(|error| cache_error(format!("cache task failed: {error}")))??;
@@ -698,12 +850,14 @@ pub async fn cache_get_meta(
     app: AppHandle,
     state: tauri::State<'_, Arc<CacheState>>,
     key: String,
+    allow_expired: Option<bool>,
 ) -> Result<Option<CacheEntryMeta>, CommandError> {
     let root_dir = cache_root(&app)?;
     let store = Arc::clone(&state);
     let root_for_flush = root_dir.clone();
+    let allow_expired = allow_expired.unwrap_or(false);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        store.get_entry_meta_sync(&root_dir, &key, unix_millis())
+        store.get_entry_meta_sync(&root_dir, &key, unix_millis(), allow_expired)
     })
     .await
     .map_err(|error| cache_error(format!("cache task failed: {error}")))??;
@@ -819,6 +973,21 @@ pub async fn cache_clear_category(
 }
 
 #[tauri::command]
+pub async fn cache_set_disabled_categories(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<CacheState>>,
+    categories: Vec<String>,
+) -> Result<CacheStats, CommandError> {
+    let root_dir = cache_root(&app)?;
+    let store = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        store.set_disabled_categories_sync(&root_dir, categories)
+    })
+    .await
+    .map_err(|error| cache_error(format!("cache task failed: {error}")))?
+}
+
+#[tauri::command]
 pub async fn cache_set_max_bytes(
     app: AppHandle,
     state: tauri::State<'_, Arc<CacheState>>,
@@ -892,11 +1061,12 @@ mod tests {
         let mtime_before = fs::metadata(&path).unwrap().modified().unwrap();
 
         let (meta, dirty) = store
-            .get_entry_meta_sync(&root, key, 2_000)
+            .get_entry_meta_sync(&root, key, 2_000, false)
             .unwrap()
             .expect("hit");
         assert_eq!(meta.value, r#"{"id":"abc"}"#);
         assert_eq!(meta.updated_at_ms, 1_000);
+        assert!(!meta.retention_expired);
         assert!(dirty);
         assert_eq!(
             fs::metadata(&path).unwrap().modified().unwrap(),
@@ -906,7 +1076,7 @@ mod tests {
 
         // Corrupt the entry on disk -> read misses, deletes the corrupt file, and self-heals index count to 0.
         fs::write(&path, b"{corrupt").unwrap();
-        assert!(store.get_entry_meta_sync(&root, key, 3_000).unwrap().is_none());
+        assert!(store.get_entry_meta_sync(&root, key, 3_000, false).unwrap().is_none());
         assert!(!path.exists(), "corrupt entry file must be deleted on read");
         assert_eq!(store.stats_sync(&root).unwrap().entry_count, 0);
 
@@ -931,7 +1101,7 @@ mod tests {
             .set_entry_sync(&root, key.into(), payload.into(), None, None, 2_000)
             .unwrap();
         assert!(!skipped.changed);
-        let (meta, _) = store.get_entry_meta_sync(&root, key, 2_500).unwrap().unwrap();
+        let (meta, _) = store.get_entry_meta_sync(&root, key, 2_500, false).unwrap().unwrap();
         assert_eq!(meta.updated_at_ms, 2_000);
 
         // Delete the entry externally -> must NOT skip write; must restore file on disk.
@@ -1015,7 +1185,7 @@ mod tests {
         assert!(path.is_file());
 
         // Still valid right before TTL deadline.
-        assert!(store.get_entry_meta_sync(&root, key, 5_999).unwrap().is_some());
+        assert!(store.get_entry_meta_sync(&root, key, 5_999, false).unwrap().is_some());
 
         // Skip-write bumps updated_at_ms to 2_000 in RAM without rewriting disk `.json`.
         let skipped = store
@@ -1024,12 +1194,79 @@ mod tests {
         assert!(!skipped.changed);
 
         // At 6_000 (disk timestamp 1_000 + 5_000 would be expired, RAM 2_000 + 5_000 is valid).
-        assert!(store.get_entry_meta_sync(&root, key, 6_000).unwrap().is_some());
+        assert!(store.get_entry_meta_sync(&root, key, 6_000, false).unwrap().is_some());
 
-        // At 7_000 RAM TTL also elapsed -> must miss and remove both index record and file.
-        assert!(store.get_entry_meta_sync(&root, key, 7_000).unwrap().is_none());
-        assert!(!path.exists(), "expired entry file must be deleted on read");
+        // At 7_000 with allow_expired=true -> returns retained entry flagged `retention_expired: true` without deleting.
+        let (retained, _) = store
+            .get_entry_meta_sync(&root, key, 7_000, true)
+            .unwrap()
+            .expect("allow_expired must return retained payload");
+        assert!(retained.retention_expired);
+        assert!(path.is_file(), "non-destructive read must keep file for offline fallback");
+
+        // At 7_000 with allow_expired=false -> must miss and remove both index record and file.
+        assert!(store.get_entry_meta_sync(&root, key, 7_000, false).unwrap().is_none());
+        assert!(!path.exists(), "expired entry file must be deleted on destructive read");
         assert_eq!(store.stats_sync(&root).unwrap().entry_count, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_categories_block_new_and_mid_flight_writes_and_persist() {
+        let root = temp_root("disabled-categories");
+        let store = CacheState::default();
+        let search_key = "acct:a:youtube-music:search:v1:lofi";
+        let lib_key = "acct:a:youtube-music:library:v11";
+
+        store
+            .set_entry_sync(&root, search_key.into(), r#"["hit"]"#.into(), Some("search".into()), None, 100)
+            .unwrap();
+        store
+            .set_entry_sync(&root, lib_key.into(), r#"{"ok":true}"#.into(), Some("library".into()), None, 100)
+            .unwrap();
+        assert_eq!(store.stats_sync(&root).unwrap().entry_count, 2);
+
+        // Disable search & browse: clears existing search entry, keeps library entry.
+        let stats = store
+            .set_disabled_categories_sync(&root, vec!["search".into(), "browse".into()])
+            .unwrap();
+        assert_eq!(stats.entry_count, 1);
+        assert!(!entry_path(&root.join("entries"), search_key).exists());
+
+        // New write to disabled category is blocked at the gate.
+        let blocked = store
+            .set_entry_sync(&root, search_key.into(), r#"["blocked"]"#.into(), Some("search".into()), None, 200)
+            .unwrap();
+        assert!(!blocked.changed);
+        assert!(!entry_path(&root.join("entries"), search_key).exists());
+
+        // Simulate a mid-flight write whose disk write occurred before a clear/disable bumped category_gen.
+        let path = entry_path(&root.join("entries"), lib_key);
+        let stale_gen = store
+            .with_inner(root.clone(), |inner| {
+                let g = inner.category_generation("library");
+                inner.bump_category_generation("library");
+                g
+            })
+            .unwrap();
+        let write_gen = store
+            .with_inner(root.clone(), |inner| inner.write_generation)
+            .unwrap();
+        let entry = CacheEntry::new(lib_key.into(), r#"{"stale":true}"#.into(), Some("library".into()), 300, None);
+        let size = write_entry_atomic(&path, &entry).unwrap();
+        let committed = store
+            .commit_written_entry(&root, &path, &entry, size, write_gen, stale_gen, 300)
+            .unwrap();
+        assert!(!committed, "stale generation write must abort commit");
+        assert!(!path.exists(), "aborted mid-flight write must delete staged file");
+
+        // Fresh CacheState loads disabled_categories from settings.json automatically.
+        let reopened = CacheState::default();
+        let still_blocked = reopened
+            .set_entry_sync(&root, "acct:a:youtube-music:browse:v1:home".into(), "{}".into(), Some("browse".into()), None, 400)
+            .unwrap();
+        assert!(!still_blocked.changed);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1062,7 +1299,7 @@ mod tests {
         let path = entry_path(&entries_dir, key);
         assert!(path.is_file(), "rewritten entry file must not be deleted");
         let (meta, _) = store
-            .get_entry_meta_sync(&root, key, 3_000)
+            .get_entry_meta_sync(&root, key, 3_000, false)
             .unwrap()
             .expect("rewritten entry must remain readable");
         assert_eq!(meta.value, r#"["new"]"#);
