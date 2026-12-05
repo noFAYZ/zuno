@@ -3497,17 +3497,29 @@ const AUDIO_MIN_CHUNK_BYTES: u64 = 512 * 1024;
 const AUDIO_HEAD_CHUNK_BYTES: usize = 128 * 1024;
 
 /**
- * The two ranges a *playback* body is fetched in: a small head, then all the rest.
+ * Largest range a playback fill asks for after the head.
+ *
+ * About 100 s of `high` Opus. A range only reaches the buffer once its whole body has arrived,
+ * and a fill only notices it was superseded between ranges, so this bounds both how far the
+ * playable prefix can lag the download and how long a skipped track keeps `PLAYBACK_FILL_LOCK`.
+ */
+const PLAYBACK_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/**
+ * The ranges a *playback* body is fetched in: a small head, then the rest in sequential
+ * chunks of at most `PLAYBACK_CHUNK_BYTES`.
  *
  * Playback does not fan out. googlevideo refuses ranges when several are in flight on one
  * session — always the later ones, never the first — and with a track playing and another
- * warming behind it there are always two fills competing. Lowering the fan-out did not stop
- * it; removing it does, and this is how a browser streams the same file anyway.
+ * warming behind it there are always two fills competing. `fill_media_buffer` fetches these
+ * with `buffered(1)`, so only one is ever in flight: sequential, the way a browser streams the
+ * same file.
  *
- * The speed argument for fanning out does not apply here. It exists so a *download* finishes
- * quickly; playback only has to outrun the listener, and a ~130 kbps track needs about 16 KB/s
- * against a single stream that delivers far more. Latency is already handled by the head being
- * small — that is the only part a click waits for.
+ * The rest used to be one range. For a song that is a few MB and fine, but a two-hour mix is
+ * ~150 MB: nothing past the head reached the buffer until all of it had arrived, so playback
+ * (and any seek) stalled once the head ran out, and the fill held `PLAYBACK_FILL_LOCK` for the
+ * whole download — every other track, warmed or clicked, waited behind it with zero bytes
+ * until its decoder timed out and fell back to the YouTube player.
  */
 fn playback_ranges(total: usize) -> Vec<(usize, usize)> {
     if total == 0 {
@@ -3515,8 +3527,11 @@ fn playback_ranges(total: usize) -> Vec<(usize, usize)> {
     }
     let head = AUDIO_HEAD_CHUNK_BYTES.min(total);
     let mut ranges = vec![(0, head - 1)];
-    if head < total {
-        ranges.push((head, total - 1));
+    let mut start = head;
+    while start < total {
+        let end = (start + PLAYBACK_CHUNK_BYTES).min(total) - 1;
+        ranges.push((start, end));
+        start = end + 1;
     }
     ranges
 }
@@ -4135,7 +4150,7 @@ async fn fill_media_buffer(
     };
 
     /*
-     * Held for the whole fill, both ranges and the fallback.
+     * Held for the whole fill, every range and the fallback.
      *
      * `playback_ranges` removed the fan-out *within* a track after googlevideo was found to
      * refuse ranges whenever several are in flight on one session — always the later ones,
@@ -5176,7 +5191,7 @@ mod tests {
     use super::{
         apply_set_cookie, audio_url_with_range, cookie_account_identity, cookie_domain_matches,
         error_cause_chain, is_slow_persist_cookie, is_youtube_cookie_host, parse_cookie_header, sanitize_log_url,
-        audio_chunk_size, playback_ranges, serialize_cookie_pairs, MediaBuffer, AUDIO_HEAD_CHUNK_BYTES, signed_content_length, store_media_item,
+        audio_chunk_size, playback_ranges, serialize_cookie_pairs, MediaBuffer, AUDIO_HEAD_CHUNK_BYTES, PLAYBACK_CHUNK_BYTES, signed_content_length, store_media_item,
         MediaItem, AUDIO_MIN_CHUNK_BYTES, MEDIA_SERVER_MAX_ITEMS, OFFLINE_CHUNK_BYTES,
         load_superseded, LOAD_GENERATION, bytes_preview,
         YoutubeAccountStore, generate_slot_id, login_partition_directory_name,
@@ -5444,23 +5459,28 @@ mod tests {
         assert_eq!(reader.seek(SeekFrom::Start(2)).unwrap(), 2);
     }
 
-    /// The head decides how long a click waits for sound, and the two ranges must tile the
-    /// body exactly — a gap here is a hole in the audio.
+    /// The head decides how long a click waits for sound, and the ranges must tile the body
+    /// exactly — a gap here is a hole in the audio.
     #[test]
     fn playback_ranges_lead_with_a_small_head_and_cover_everything() {
-        let total = 4_000_000;
-        let ranges = playback_ranges(total);
+        // A typical song, and a two-hour mix (~150 MB of Opus) — the case that used to be one
+        // huge request after the head.
+        for total in [4_000_000, 150_000_000] {
+            let ranges = playback_ranges(total);
 
-        assert_eq!(ranges.len(), 2, "playback fetches a head and then the rest, nothing more");
-        assert_eq!(ranges[0], (0, AUDIO_HEAD_CHUNK_BYTES - 1));
-        assert_eq!(ranges[1], (AUDIO_HEAD_CHUNK_BYTES, total - 1));
+            assert_eq!(ranges[0], (0, AUDIO_HEAD_CHUNK_BYTES - 1));
 
-        let mut next = 0;
-        for (start, end) in &ranges {
-            assert_eq!(*start, next, "ranges must tile without a gap");
-            next = end + 1;
+            let mut next = 0;
+            for (start, end) in &ranges {
+                assert_eq!(*start, next, "ranges must tile without a gap");
+                assert!(
+                    end + 1 - start <= PLAYBACK_CHUNK_BYTES,
+                    "no range may be larger than one playback chunk"
+                );
+                next = end + 1;
+            }
+            assert_eq!(next, total, "ranges must cover the whole body");
         }
-        assert_eq!(next, total, "ranges must cover the whole body");
 
         // Smaller than one head is a single range, and nothing at all is no ranges.
         assert_eq!(playback_ranges(1000), vec![(0, 999)]);
