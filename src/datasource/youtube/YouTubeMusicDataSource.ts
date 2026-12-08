@@ -5720,9 +5720,14 @@ export class YouTubeMusicDataSource extends DataSource {
               .map((candidate: any) => candidate.mime_type)
               .filter(Boolean)
               .slice(0, 8);
-            throw new Error(
-              `YouTube returned no playable audio format. Offered: ${offered.join(", ") || "none"}`,
+            const playability = info.playability_status;
+            const error = new Error(
+              `YouTube returned no playable audio format. Offered: ${offered.join(", ") || "none"}`
+                + (playability ? ` (${playability.status}: ${playability.reason || "no reason"})` : ""),
             );
+            // Nothing offered at all means the session was refused, not that the track lacks audio (#232).
+            (error as { refused?: boolean }).refused = offered.length === 0;
+            throw error;
           }
 
           /*
@@ -5765,7 +5770,20 @@ export class YouTubeMusicDataSource extends DataSource {
         };
 
         if (label === "download") {
-          await this.withDownloadLock(resolveWithClient);
+          await this.withDownloadLock(async () => {
+            try {
+              await resolveWithClient();
+            } catch (error) {
+              if (!(error as { refused?: boolean }).refused) throw error;
+              // ponytail: one retry on a fresh visitor ID; a refused IP pays one extra client build per track.
+              logInternalWarn("YouTubeMusicDataSource.getStreamData download refused, new visitor", {
+                trackId: track.id,
+                error: (error as Error).message,
+              });
+              this.downloadClientPromise = null;
+              await resolveWithClient();
+            }
+          });
         } else {
           await resolveWithClient();
         }
