@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { logInternalDebug, logInternalError, logInternalInfo } from "../../internal/logging";
 import { toBase64 } from "../../internal/base64";
 import { decodeFrame } from "../../internal/ipcFrame";
+import { type RequestPriority, youtubeRequestGuard } from "../../internal/cache";
 
 type ProxyHttpMeta = {
   status: number;
@@ -67,7 +68,21 @@ export function setAuthConfirmedHandler(handler: ((at: number) => void) | null):
 
 type TauriFetchInit = RequestInit & {
   timeoutMs?: number;
+  guardPriority?: RequestPriority;
+  waitOnRateLimit?: boolean;
 };
+
+function isYouTubeGuardedUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.pathname.startsWith("/youtubei/")
+      && (parsed.hostname === "music.youtube.com" || parsed.hostname === "www.youtube.com")
+    );
+  } catch {
+    return false;
+  }
+}
 
 function normalizeUrl(input: RequestInfo | URL): string {
   if (typeof input === "string") return input;
@@ -217,7 +232,9 @@ export async function tauriFetch(input: RequestInfo | URL, init?: TauriFetchInit
 
   const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
   signal?.throwIfAborted();
-  try {
+  const guardedYouTubeCall = isYouTubeGuardedUrl(url);
+
+  const dispatch = async () => {
     const request = invoke<ArrayBuffer>("proxy_http_request", {
       input: { url, method, headers, body_base64, timeout_ms: init?.timeoutMs },
     });
@@ -227,7 +244,25 @@ export async function tauriFetch(input: RequestInfo | URL, init?: TauriFetchInit
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       })])
       : request);
-    const { meta, body } = decodeFrame<ProxyHttpMeta>(frame);
+    const decoded = decodeFrame<ProxyHttpMeta>(frame);
+
+    if (guardedYouTubeCall) {
+      if (decoded.meta.status === 429 || decoded.meta.status === 503) {
+        youtubeRequestGuard.recordRateLimit(decoded.meta.headers["retry-after"] ?? null);
+      } else if (decoded.meta.status >= 200 && decoded.meta.status < 300) {
+        youtubeRequestGuard.recordSuccess();
+      }
+    }
+    return decoded;
+  };
+
+  try {
+    const { meta, body } = guardedYouTubeCall
+      ? await youtubeRequestGuard.schedule(dispatch, {
+          priority: init?.guardPriority ?? "foreground",
+          waitOnRateLimit: init?.waitOnRateLimit,
+        })
+      : await dispatch();
 
     if (meta.cookie) {
       liveCookie = meta.cookie;

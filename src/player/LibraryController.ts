@@ -481,7 +481,7 @@ export class LibraryController {
     }
   }
 
-  async refresh(options: { suppressFailure?: boolean } = {}): Promise<void> {
+  async refresh(options: { suppressFailure?: boolean; forceRefresh?: boolean } = {}): Promise<void> {
     if (!this.dataSource.getLibrary) return;
     this.setState({ status: "loading", authPrompt: null, error: null });
     try {
@@ -495,6 +495,7 @@ export class LibraryController {
             // expired session behind a cache hit ever becomes visible.
             if (error instanceof AuthExpiredError) this.markSessionExpired();
           },
+          options.forceRefresh ? { forceRefresh: true } : undefined,
         ),
         LIBRARY_REFRESH_TIMEOUT_MS,
         "YouTube Music library sync timed out.",

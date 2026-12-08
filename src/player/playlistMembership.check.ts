@@ -1,16 +1,6 @@
 /**
- * Self-check for the remembered-membership store. There is no test runner in this project, so
- * it runs through esbuild (already a Vite dependency) to resolve the extensionless imports:
- *
- *   npx esbuild src/player/playlistMembership.check.ts --bundle --platform=node --format=esm
- *     --outfile=check.mjs && node check.mjs
- *
- * Covers the parts that are easy to get wrong — pruning oldest-first and the re-insert that
- * keeps the order honest. Local membership is derived from storage rather than remembered,
- * so it is not exercised here.
+ * Self-check for the remembered-membership store.
  */
-/* Hand-rolled rather than node:assert, so this file needs no Node type declarations and the
-   app's `tsc --noEmit` keeps passing over it. */
 export {};
 
 function check(condition: boolean, message: string): void {
@@ -32,14 +22,26 @@ const store = new Map<string, string>();
 Object.assign(globalThis, {
   window: {},
   localStorage: {
+    get length() {
+      return store.size;
+    },
+    key: (index: number) => [...store.keys()][index] ?? null,
     getItem: (key: string) => store.get(key) ?? null,
     setItem: (key: string, value: string) => void store.set(key, value),
+    removeItem: (key: string) => void store.delete(key),
   },
 });
 
-const { forgetTrackInPlaylist, isTrackKnownInPlaylist, rememberTrackInPlaylist } = await import(
-  "./playlistMembership.ts"
-);
+const {
+  clearLegacyPlaylistMembership,
+  clearMembershipForAccountPrefix,
+  forgetTrackInPlaylist,
+  isTrackKnownInPlaylist,
+  reconcilePlaylistTrackMembership,
+  reconcileTrackPlaylists,
+  rememberTrackInPlaylist,
+  setMembershipAccountScope,
+} = await import("./playlistMembership.ts");
 
 const track = (id: string) => ({ id, source: "youtube", title: id, artist: "" }) as never;
 const playlist = (id: string) => ({ id, title: id }) as never;
@@ -73,5 +75,35 @@ const pruned = JSON.parse(store.get("ytc-playlist-membership-v1")!);
 equal(Object.keys(pruned).length, 1000);
 equal(isTrackKnownInPlaylist(track("t1199"), playlist("p1")), true);
 equal(isTrackKnownInPlaylist(track("t0"), playlist("p1")), false);
+
+// Legacy cleanup removes unscoped key.
+clearLegacyPlaylistMembership();
+equal(store.has("ytc-playlist-membership-v1"), false);
+
+// Scoped multi-account isolation + authoritative reconciliation.
+setMembershipAccountScope("slotA--chan1");
+rememberTrackInPlaylist(track("s1"), playlist("VLPL1"));
+equal(isTrackKnownInPlaylist(track("s1"), playlist("PL1")), true, "VL prefix normalized");
+
+// Reconcile drops PL1 when YouTube reports only PL2.
+reconcileTrackPlaylists(track("s1"), ["PL2"]);
+equal(isTrackKnownInPlaylist(track("s1"), playlist("PL1")), false);
+equal(isTrackKnownInPlaylist(track("s1"), playlist("PL2")), true);
+
+// Full playlist snapshot reconciliation adds missing tracks and drops removed ones.
+reconcilePlaylistTrackMembership(playlist("PL2"), [track("s2")]);
+equal(isTrackKnownInPlaylist(track("s1"), playlist("PL2")), false);
+equal(isTrackKnownInPlaylist(track("s2"), playlist("PL2")), true);
+
+// Switching accounts isolates ticks; removing account prefix cleans only that account.
+setMembershipAccountScope("slotB--chan1");
+equal(isTrackKnownInPlaylist(track("s2"), playlist("PL2")), false);
+rememberTrackInPlaylist(track("s2"), playlist("PL9"));
+
+clearMembershipForAccountPrefix("slotA--");
+setMembershipAccountScope("slotA--chan1");
+equal(isTrackKnownInPlaylist(track("s2"), playlist("PL2")), false);
+setMembershipAccountScope("slotB--chan1");
+equal(isTrackKnownInPlaylist(track("s2"), playlist("PL9")), true);
 
 console.log("playlistMembership: ok");

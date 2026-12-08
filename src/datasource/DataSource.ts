@@ -37,6 +37,10 @@ export class AuthExpiredError extends Error {
   }
 }
 
+export type DataSourceReadOptions = {
+  forceRefresh?: boolean;
+};
+
 export type StreamData = {
   bytes?: ArrayBuffer;
   mimeType?: string;
@@ -125,6 +129,7 @@ export abstract class DataSource {
   getLibrary?(
     onUpdate?: (library: LibrarySnapshot) => void,
     onError?: (error: unknown) => void,
+    options?: DataSourceReadOptions,
   ): Promise<LibrarySnapshot>;
   getAlbumTracks?(album: Album, onUpdate?: (tracks: Track[]) => void): Promise<Track[]>;
   setAlbumSaved?(album: Album, saved: boolean): Promise<void>;

@@ -70,6 +70,7 @@ export class RequestGuard {
 
   private activeTotal = 0;
   private activeBackground = 0;
+  private activeBackgroundOps = 0;
   private readonly queue: QueuedTask[] = [];
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private rateLimitedUntilMs = 0;
@@ -190,6 +191,29 @@ export class RequestGuard {
     });
     this.inFlight.set(dedupeKey, tracked);
     return tracked;
+  }
+
+  /**
+   * Deduplicates and limits concurrent multi-request background SWR refreshes without occupying
+   * a transport slot (avoiding nested deadlock when inner `tauriFetch` calls `schedule`).
+   * Returns `null` immediately when rate-limited or at background capacity.
+   */
+  runBackgroundRefresh<T>(
+    dedupeKey: string,
+    task: () => Promise<T>,
+  ): Promise<T | null> {
+    const existing = this.inFlight.get(dedupeKey) as Promise<T | null> | undefined;
+    if (existing) {
+      return existing;
+    }
+    if (this.isRateLimited() || this.activeBackgroundOps >= this.maxBackgroundConcurrent) {
+      return Promise.resolve(null);
+    }
+
+    this.activeBackgroundOps += 1;
+    return this.dedupe(dedupeKey, () => task()).finally(() => {
+      this.activeBackgroundOps -= 1;
+    });
   }
 
   /**
