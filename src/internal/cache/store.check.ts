@@ -23,6 +23,8 @@ function createMemoryBackend(now: () => number): {
     maxBytes: 512 * 1024 * 1024,
     usedBytes: [...entries.values()].reduce((acc, item) => acc + item.value.length, 0),
     entryCount: entries.size,
+    writable: true,
+    writeError: null,
   });
 
   const backend: CacheBackend = {
@@ -234,6 +236,69 @@ async function main() {
   const raceReadResult = await pendingRead;
   equal(raceReadResult.status, "miss", "deferred read after privacy disable must miss");
   equal(raceReadResult.value, null, "deferred read after privacy disable must not return payload");
+
+  // 6. Unwritable disk fallback keeps entries in session RAM and stops spamming backend.set.
+  let diskWriteCalls = 0;
+  const unwritableMessage = "Zuno cannot write to cache folder \"/tmp/zuno-readonly\".";
+  const roBackend: CacheBackend = {
+    ...mem.backend,
+    async set() {
+      diskWriteCalls += 1;
+      return { changed: false, writable: false, writeError: unwritableMessage };
+    },
+    async clearAll() {
+      return { ...(await mem.backend.clearAll()), writable: true, writeError: null };
+    },
+  };
+  const roStore = new CacheStore(roBackend, () => fakeNow, { registerWithGlobalTrim: false });
+  const roKey1 = "youtube-music:track:v1:ro1";
+  const roKey2 = "youtube-music:track:v1:ro2";
+
+  equal(await roStore.setJson(roKey1, { id: "ro1" }), false, "first unwritable write reports false");
+  equal(diskWriteCalls, 1, "first write hit backend.set once");
+  equal(roStore.getStorageStatus().writable, false, "store switched to read-only fallback");
+  equal(roStore.getStorageStatus().writeError, unwritableMessage, "readable error surfaced");
+
+  // Second write skips backend.set completely and stores in session memo.
+  equal(await roStore.setJson(roKey2, { id: "ro2" }), false, "second write skips disk cleanly");
+  equal(diskWriteCalls, 1, "subsequent writes must not spam backend.set");
+  equal(
+    JSON.stringify(await roStore.getJson(roKey2)),
+    JSON.stringify({ id: "ro2" }),
+    "in-memory session cache still serves writes",
+  );
+
+  // Recovery via clearAll restores writable state.
+  await roStore.clearAll();
+  equal(roStore.getStorageStatus().writable, true, "clearAll restores writable status");
+  equal(roStore.getStorageStatus().writeError, null, "clearAll clears writeError");
+
+  // 7. Unwritable fallback must NOT bypass privacy disable that ran while backend.set was pending.
+  let releaseRoPrivacySet!: () => void;
+  const roPrivacyWait = new Promise<void>((r) => {
+    releaseRoPrivacySet = r;
+  });
+  const roPrivacyBackend: CacheBackend = {
+    ...mem.backend,
+    async set() {
+      await roPrivacyWait;
+      return { changed: false, writable: false, writeError: unwritableMessage };
+    },
+  };
+  const roPrivacyStore = new CacheStore(roPrivacyBackend, () => fakeNow, { registerWithGlobalTrim: false });
+  const roPrivacyKey = "acct:a:youtube-music:search:v1:privacy-ro";
+  const pendingRoPrivacyWrite = roPrivacyStore.setJson(roPrivacyKey, ["secret-query"]);
+  await Promise.resolve();
+  await roPrivacyStore.setSearchBrowseCachingEnabled(false);
+  releaseRoPrivacySet();
+  equal(await pendingRoPrivacyWrite, false, "unwritable write after privacy disable returns false");
+  // Re-enable search caching: stale search value must NOT appear from memo.
+  await roPrivacyStore.setSearchBrowseCachingEnabled(true);
+  equal(
+    await roPrivacyStore.getJson(roPrivacyKey),
+    null,
+    "re-enabling category after unwritable race must not expose invalidated entry",
+  );
 }
 
 await main();

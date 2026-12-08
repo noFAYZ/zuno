@@ -1,6 +1,11 @@
 export {};
 
-import { parseRetryAfterMs, RateLimitCooldownError, RequestGuard } from "./requestGuard";
+import {
+  MAX_TIMEOUT_CHUNK_MS,
+  parseRetryAfterMs,
+  RateLimitCooldownError,
+  RequestGuard,
+} from "./requestGuard";
 
 function check(condition: boolean, message: string): void {
   if (!condition) throw new Error(`FAILED: ${message}`);
@@ -85,11 +90,24 @@ async function main() {
   fakeNow += 10_000;
   equal(guard.isRateLimited(), false, "rate-limit expires");
 
+  // Server Retry-After exceeding local maxBackoffMs (60s) must still be honored.
+  const serverLongDelay = guard.recordRateLimit("300");
+  equal(serverLongDelay, 300_000, "Retry-After above maxBackoffMs is not truncated");
+  fakeNow += 300_000;
+  guard.reset();
+
   const backoff1 = guard.recordRateLimit(null);
   const backoff2 = guard.recordRateLimit(null);
   check(backoff2 >= backoff1, "backoff grows across consecutive 429s");
+  // Concurrent in-flight 2xx while still inside cooldown must NOT lift the cooldown.
   guard.recordSuccess();
-  equal(guard.isRateLimited(), false, "recordSuccess clears rate limit");
+  equal(guard.isRateLimited(), true, "concurrent recordSuccess does not clear active cooldown");
+  // Once deadline passes, recordSuccess resets consecutive backoff count.
+  fakeNow += backoff2;
+  guard.recordSuccess();
+  equal(guard.isRateLimited(), false, "cooldown ends after deadline");
+  equal(guard.recordRateLimit(null), 5_000, "backoff resets to base after post-cooldown success");
+  guard.reset();
 
   // Operation-level dedupe + transport-level schedule compose without deadlocking.
   let transportCalls = 0;
@@ -159,6 +177,40 @@ async function main() {
   guard.flushCooldownIfReady();
   await queuedFg;
   equal(fgRan, true, "queued foreground task dispatches once cooldown expires");
+
+  // Overflow / multi-week Retry-After validation and chunked timer scheduling.
+  equal(parseRetryAfterMs("9".repeat(400), fakeNow), null, "numeric overflow Retry-After returns null");
+  const scheduledDelays: number[] = [];
+  let timerCb: (() => void) | null = null;
+  let chunkNow = 50_000;
+  const chunkedGuard = new RequestGuard({
+    now: () => chunkNow,
+    setTimer(cb, delayMs) {
+      scheduledDelays.push(delayMs);
+      timerCb = cb;
+      return scheduledDelays.length;
+    },
+    clearTimer() {
+      timerCb = null;
+    },
+  });
+  // 3,000,000 seconds (~34.7 days) exceeds 32-bit signed int32 max (~24.85 days).
+  const multiWeekMs = chunkedGuard.recordRateLimit("3000000");
+  equal(multiWeekMs, 3_000_000_000, "full 34.7d deadline recorded");
+  let longFgRan = false;
+  const longFg = chunkedGuard.schedule(async () => {
+    longFgRan = true;
+  }, { priority: "foreground" });
+  equal(scheduledDelays[0], MAX_TIMEOUT_CHUNK_MS, "timer delay clamped to 32-bit int max");
+  // Simulate first chunk firing -> re-arms remaining delay instead of running early.
+  chunkNow += MAX_TIMEOUT_CHUNK_MS;
+  timerCb!();
+  equal(longFgRan, false, "task must not dispatch before full multi-week deadline");
+  equal(scheduledDelays[1], 3_000_000_000 - MAX_TIMEOUT_CHUNK_MS, "remaining delay re-armed cleanly");
+  chunkNow += scheduledDelays[1];
+  timerCb!();
+  await longFg;
+  equal(longFgRan, true, "task dispatches once full deadline elapses");
 }
 
 await main();

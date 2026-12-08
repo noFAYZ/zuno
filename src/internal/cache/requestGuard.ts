@@ -16,6 +16,8 @@ export interface RequestGuardOptions {
   baseBackoffMs?: number;
   maxBackoffMs?: number;
   now?: () => number;
+  setTimer?: (callback: () => void, delayMs: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
 }
 
 interface QueuedTask {
@@ -28,6 +30,9 @@ const DEFAULT_MAX_CONCURRENT = 4;
 const DEFAULT_MAX_BACKGROUND_CONCURRENT = 2;
 const DEFAULT_BASE_BACKOFF_MS = 5_000;
 const DEFAULT_MAX_BACKOFF_MS = 120_000;
+/** WebView/Node `setTimeout` uses a signed 32-bit int; larger delays overflow and fire at 0ms. */
+export const MAX_TIMEOUT_CHUNK_MS = 0x7fff_ffff;
+const MAX_RETRY_AFTER_MS = 365 * 24 * 60 * 60 * 1_000;
 
 export function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | null {
   if (!headerValue) return null;
@@ -36,12 +41,16 @@ export function parseRetryAfterMs(headerValue: string | null | undefined, nowMs 
 
   if (/^\d+$/.test(trimmed)) {
     const seconds = Number(trimmed);
-    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1_000 : null;
+    const ms = seconds * 1_000;
+    if (!Number.isFinite(seconds) || !Number.isFinite(ms) || ms < 0) {
+      return null;
+    }
+    return Math.min(ms, MAX_RETRY_AFTER_MS);
   }
 
   const targetMs = Date.parse(trimmed);
-  if (Number.isNaN(targetMs)) return null;
-  return Math.max(0, targetMs - nowMs);
+  if (!Number.isFinite(targetMs)) return null;
+  return Math.min(Math.max(0, targetMs - nowMs), MAX_RETRY_AFTER_MS);
 }
 
 /**
@@ -56,6 +65,8 @@ export class RequestGuard {
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly now: () => number;
+  private readonly setTimer: (callback: () => void, delayMs: number) => unknown;
+  private readonly clearTimer: (handle: unknown) => void;
 
   private activeTotal = 0;
   private activeBackground = 0;
@@ -63,7 +74,7 @@ export class RequestGuard {
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private rateLimitedUntilMs = 0;
   private consecutiveRateLimits = 0;
-  private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
+  private cooldownTimer: unknown | null = null;
 
   constructor(options: RequestGuardOptions = {}) {
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
@@ -74,6 +85,8 @@ export class RequestGuard {
     this.baseBackoffMs = Math.max(500, options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS);
     this.maxBackoffMs = Math.max(this.baseBackoffMs, options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
     this.now = options.now ?? (() => Date.now());
+    this.setTimer = options.setTimer ?? ((cb, ms) => globalThis.setTimeout(cb, ms));
+    this.clearTimer = options.clearTimer ?? ((handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>));
   }
 
   setLimits(maxConcurrent: number, maxBackgroundConcurrent: number): void {
@@ -109,11 +122,12 @@ export class RequestGuard {
       delayMs = parseRetryAfterMs(retryAfterHeaderOrMs, nowMs);
     }
 
-    if (delayMs === null) {
+    if (delayMs === null || !Number.isFinite(delayMs) || delayMs < 0) {
       const exponent = Math.min(6, this.consecutiveRateLimits - 1);
       delayMs = Math.min(this.maxBackoffMs, this.baseBackoffMs * (3 ** exponent));
     } else {
-      delayMs = Math.min(this.maxBackoffMs, Math.max(this.baseBackoffMs, delayMs));
+      // Honor server-directed Retry-After (bounded against numeric overflow) even past maxBackoffMs.
+      delayMs = Math.min(MAX_RETRY_AFTER_MS, Math.max(this.baseBackoffMs, delayMs));
     }
 
     this.rateLimitedUntilMs = Math.max(this.rateLimitedUntilMs, nowMs + delayMs);
@@ -132,6 +146,10 @@ export class RequestGuard {
   }
 
   recordSuccess(): void {
+    // An older in-flight request finishing after a peer received 429/503 must not lift cooldown.
+    if (this.isRateLimited()) {
+      return;
+    }
     this.consecutiveRateLimits = 0;
     this.rateLimitedUntilMs = 0;
     this.clearCooldownTimer();
@@ -289,8 +307,9 @@ export class RequestGuard {
 
   private scheduleCooldownDrain(delayMs: number): void {
     this.clearCooldownTimer();
-    if (this.queue.length === 0 || delayMs <= 0) return;
-    this.cooldownTimer = setTimeout(() => {
+    if (this.queue.length === 0 || !Number.isFinite(delayMs) || delayMs <= 0) return;
+    const chunkMs = Math.min(Math.max(1, Math.ceil(delayMs)), MAX_TIMEOUT_CHUNK_MS);
+    this.cooldownTimer = this.setTimer(() => {
       this.cooldownTimer = null;
       const remaining = this.getRateLimitRemainingMs();
       if (remaining > 0) {
@@ -298,12 +317,12 @@ export class RequestGuard {
         return;
       }
       this.drainQueue();
-    }, delayMs);
+    }, chunkMs);
   }
 
   private clearCooldownTimer(): void {
     if (this.cooldownTimer !== null) {
-      clearTimeout(this.cooldownTimer);
+      this.clearTimer(this.cooldownTimer);
       this.cooldownTimer = null;
     }
   }

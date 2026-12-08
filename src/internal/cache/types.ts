@@ -35,6 +35,8 @@ export interface CacheStats {
   maxBytes: number;
   usedBytes: number;
   entryCount: number;
+  writable: boolean;
+  writeError: string | null;
 }
 
 export interface CategoryCacheStats {
@@ -53,6 +55,8 @@ export interface CacheEntryMeta {
 
 export interface CacheWriteResult {
   changed: boolean;
+  writable?: boolean;
+  writeError?: string | null;
 }
 
 export interface CacheReadOptions {

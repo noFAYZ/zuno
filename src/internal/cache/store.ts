@@ -103,6 +103,8 @@ export class CacheStore {
   private globalEpoch = 1;
   private epochSeq = 1;
   private profile: CacheSyncProfile = "balanced";
+  private writable = true;
+  private writeError: string | null = null;
 
   constructor(
     backend: CacheBackend = createTauriCacheBackend(),
@@ -129,6 +131,10 @@ export class CacheStore {
 
   setSyncProfile(profile: CacheSyncProfile): void {
     this.profile = profile;
+  }
+
+  getStorageStatus(): { writable: boolean; writeError: string | null } {
+    return { writable: this.writable, writeError: this.writeError };
   }
 
   isCategoryDisabled(category: CacheCategory): boolean {
@@ -364,8 +370,41 @@ export class CacheStore {
         return false;
       }
 
+      if (!this.writable) {
+        // Keep session RAM cache updated without hammering an unwritable disk path.
+        this.memo.set(key, {
+          value,
+          category,
+          updatedAtMs: this.now(),
+          retentionExpired: false,
+          byteWeight: serialized.length * 2,
+        });
+        return false;
+      }
+
       try {
         const result = await this.backend.set(key, serialized, category, ttlMs);
+        if (result.writable === false) {
+          const firstNotice = this.writable;
+          this.writable = false;
+          this.writeError = result.writeError ?? this.writeError;
+          if (firstNotice) {
+            logInternalWarn("cache.disk fallback to memory-only", { pathRedacted: true });
+          }
+          // Re-check privacy/epoch before memoizing so an in-flight toggle cannot leak back in.
+          if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
+            this.memo.delete(key);
+            return false;
+          }
+          this.memo.set(key, {
+            value,
+            category,
+            updatedAtMs: this.now(),
+            retentionExpired: false,
+            byteWeight: serialized.length * 2,
+          });
+          return false;
+        }
         // If a mutation or privacy toggle invalidated this key while `backend.set` was in flight,
         // roll back the stale disk write inside the serial queue before any later write runs.
         if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
@@ -434,22 +473,30 @@ export class CacheStore {
     return stats;
   }
 
-  getStats(): Promise<CacheStats> {
-    return this.backend.stats();
+  async getStats(): Promise<CacheStats> {
+    const stats = await this.backend.stats();
+    this.writable = stats.writable;
+    this.writeError = stats.writeError;
+    return stats;
   }
 
   getCategoryStats(): Promise<CategoryCacheStats[]> {
     return this.backend.categoryStats();
   }
 
-  setMaxBytes(maxBytes: number): Promise<CacheStats> {
-    return this.backend.setMaxBytes(maxBytes);
+  async setMaxBytes(maxBytes: number): Promise<CacheStats> {
+    const stats = await this.backend.setMaxBytes(maxBytes);
+    this.writable = stats.writable;
+    this.writeError = stats.writeError;
+    return stats;
   }
 
   async clearAll(): Promise<CacheStats> {
     this.bumpAllEpochs();
     clearAllRegisteredMemoryCaches();
     const stats = await this.backend.clearAll();
+    this.writable = stats.writable;
+    this.writeError = stats.writeError;
     emitCacheInvalidation({ type: "all" }, "clear", this.now());
     return stats;
   }

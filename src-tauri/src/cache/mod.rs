@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
-use crate::{replace_file, unix_millis, CommandError};
+use crate::{unix_millis, CommandError};
 
 use self::entry::{
-    entry_path, hash_content, hash_key, infer_category, read_entry, unique_temp_path,
-    write_entry_atomic, CacheEntry, MAX_CACHE_KEY_BYTES,
+    ensure_private_dir, ensure_private_file, entry_path, format_unwritable_cache_message,
+    hash_content, hash_key, infer_category, read_entry, write_bytes_atomic,
+    write_entry_atomic_checked, CacheEntry, MAX_CACHE_KEY_BYTES,
 };
 use self::eviction::{delete_paths_under_stripe, plan_eviction};
 use self::index::{CacheIndex, IndexRecord};
@@ -38,6 +39,8 @@ pub struct CacheStats {
     pub max_bytes: u64,
     pub used_bytes: u64,
     pub entry_count: usize,
+    pub writable: bool,
+    pub write_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -52,6 +55,8 @@ pub struct CategoryCacheStats {
 #[serde(rename_all = "camelCase")]
 pub struct CacheWriteResult {
     pub changed: bool,
+    pub writable: bool,
+    pub write_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -71,6 +76,8 @@ struct CacheInner {
     disabled_categories: HashSet<String>,
     write_generation: u64,
     category_generations: HashMap<String, u64>,
+    read_only_fallback: bool,
+    write_error: Option<String>,
     index: CacheIndex,
 }
 
@@ -157,10 +164,6 @@ fn write_settings_atomic(
     max_bytes: u64,
     disabled_categories: &HashSet<String>,
 ) -> Result<(), CommandError> {
-    if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| cache_error(format!("directory creation failed: {error}")))?;
-    }
     let sorted_disabled: Vec<String> = disabled_categories
         .iter()
         .cloned()
@@ -172,18 +175,7 @@ fn write_settings_atomic(
         disabled_categories: sorted_disabled,
     })
     .map_err(|error| cache_error(format!("serialization failed: {error}")))?;
-    let temp_path = unique_temp_path(settings_path);
-    if let Err(error) = fs::write(&temp_path, bytes) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(cache_error(format!("cache settings write failed: {error}")));
-    }
-    if let Err(error) = replace_file(&temp_path, settings_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(cache_error(format!(
-            "cache settings finalize failed: {error}"
-        )));
-    }
-    Ok(())
+    write_bytes_atomic(settings_path, &bytes, "cache settings")
 }
 
 fn is_ttl_expired(updated_at_ms: u64, ttl_ms: Option<u64>, now_ms: u64) -> bool {
@@ -306,6 +298,10 @@ impl CacheState {
 
         let entries_dir = root_dir.join("entries");
         let settings_path = root_dir.join("settings.json");
+        ensure_private_dir(&root_dir)?;
+        ensure_private_dir(&entries_dir)?;
+        ensure_private_file(&settings_path)?;
+        ensure_private_file(&CacheIndex::index_path(&root_dir))?;
         let (max_bytes, disabled_categories) = read_settings_from_disk(&settings_path);
         let index = CacheIndex::load_or_rebuild(&root_dir, &entries_dir, unix_millis());
 
@@ -320,6 +316,8 @@ impl CacheState {
             disabled_categories,
             write_generation: 0,
             category_generations: HashMap::new(),
+            read_only_fallback: false,
+            write_error: None,
             index,
         });
         Ok((inner.root_dir.clone(), inner.entries_dir.clone()))
@@ -491,10 +489,10 @@ impl CacheState {
         path: &Path,
         entry: &CacheEntry,
         size_bytes: u64,
-        expected_write_gen: u64,
-        expected_cat_gen: u64,
+        generations: (u64, u64),
         now_ms: u64,
     ) -> Result<bool, CommandError> {
+        let (expected_write_gen, expected_cat_gen) = generations;
         let committed = self.with_inner(root_dir.to_path_buf(), |inner| {
             if inner.disabled_categories.contains(&entry.category)
                 || inner.write_generation != expected_write_gen
@@ -512,6 +510,25 @@ impl CacheState {
             let _ = fs::remove_file(path);
         }
         Ok(committed)
+    }
+
+    fn mark_unwritable(&self, root_dir: &Path, kind: std::io::ErrorKind) -> Option<String> {
+        let message = format_unwritable_cache_message(root_dir, kind);
+        let first_notice = self
+            .with_inner(root_dir.to_path_buf(), |inner| {
+                let was_writable = !inner.read_only_fallback;
+                inner.read_only_fallback = true;
+                inner.write_error = Some(message.clone());
+                was_writable
+            })
+            .unwrap_or(false);
+        if first_notice {
+            // Omit full filesystem path from diagnostic logs so local usernames are not leaked.
+            eprintln!(
+                "[internal][tauri][warn] cache folder is unwritable ({kind:?}); keeping session cache in memory"
+            );
+        }
+        Some(message)
     }
 
     fn set_entry_sync(
@@ -545,7 +562,7 @@ impl CacheState {
         let content_hash = hash_content(&value);
 
         enum PreWriteCheck {
-            BlockedOrSkipped,
+            BlockedOrSkipped { writable: bool, write_error: Option<String> },
             Proceed { write_gen: u64, cat_gen: u64 },
         }
 
@@ -556,8 +573,17 @@ impl CacheState {
                 .map_err(|_| cache_error("cache key lock unavailable"))?;
 
             let check = self.with_inner(root_dir.to_path_buf(), |inner| {
+                if inner.read_only_fallback {
+                    return PreWriteCheck::BlockedOrSkipped {
+                        writable: false,
+                        write_error: inner.write_error.clone(),
+                    };
+                }
                 if inner.disabled_categories.contains(&resolved_category) {
-                    return PreWriteCheck::BlockedOrSkipped;
+                    return PreWriteCheck::BlockedOrSkipped {
+                        writable: true,
+                        write_error: None,
+                    };
                 }
                 if path.is_file()
                     && inner
@@ -565,7 +591,10 @@ impl CacheState {
                         .try_skip_write(&key, &resolved_category, content_hash, ttl_ms, now_ms)
                         .is_some()
                 {
-                    return PreWriteCheck::BlockedOrSkipped;
+                    return PreWriteCheck::BlockedOrSkipped {
+                        writable: true,
+                        write_error: None,
+                    };
                 }
                 PreWriteCheck::Proceed {
                     write_gen: inner.write_generation,
@@ -574,21 +603,38 @@ impl CacheState {
             })?;
 
             let PreWriteCheck::Proceed { write_gen, cat_gen } = check else {
-                return Ok(CacheWriteResult { changed: false });
+                if let PreWriteCheck::BlockedOrSkipped { writable, write_error } = check {
+                    return Ok(CacheWriteResult {
+                        changed: false,
+                        writable,
+                        write_error,
+                    });
+                }
+                unreachable!();
             };
 
             let entry = CacheEntry::new(key.clone(), value, Some(resolved_category), now_ms, ttl_ms);
-            match write_entry_atomic(&path, &entry) {
+            match write_entry_atomic_checked(&path, &entry) {
                 Ok(size_bytes) => self.commit_written_entry(
                     root_dir,
                     &path,
                     &entry,
                     size_bytes,
-                    write_gen,
-                    cat_gen,
+                    (write_gen, cat_gen),
                     now_ms,
                 )?,
                 Err(first_error) => {
+                    if first_error.is_unwritable {
+                        let message = self.mark_unwritable(root_dir, first_error.kind);
+                        return Ok(CacheWriteResult {
+                            changed: false,
+                            writable: false,
+                            write_error: message,
+                        });
+                    }
+                    if !first_error.may_be_disk_full {
+                        return Err(first_error.command);
+                    }
                     // Release this key's stripe before acquiring eviction stripes, then re-acquire for retry.
                     drop(_stripe);
                     let half_budget =
@@ -596,7 +642,7 @@ impl CacheState {
                     let reclaimed =
                         self.evict_to_budget_sync(root_dir, &entries_dir, Some(half_budget), now_ms)?;
                     if reclaimed == 0 {
-                        return Err(first_error);
+                        return Err(first_error.command);
                     }
                     let _retry_stripe = self
                         .stripe_for(&key)
@@ -604,21 +650,36 @@ impl CacheState {
                         .map_err(|_| cache_error("cache key lock unavailable"))?;
                     // Re-check gate before spending disk I/O on retry.
                     let still_allowed = self.with_inner(root_dir.to_path_buf(), |inner| {
-                        !inner.disabled_categories.contains(&entry.category)
+                        !inner.read_only_fallback
+                            && !inner.disabled_categories.contains(&entry.category)
                             && inner.write_generation == write_gen
                             && inner.category_generation(&entry.category) == cat_gen
                     })?;
                     if !still_allowed {
-                        return Ok(CacheWriteResult { changed: false });
+                        return Ok(CacheWriteResult {
+                            changed: false,
+                            writable: true,
+                            write_error: None,
+                        });
                     }
-                    let size_bytes = write_entry_atomic(&path, &entry)?;
+                    let size_bytes = match write_entry_atomic_checked(&path, &entry) {
+                        Ok(size) => size,
+                        Err(retry_err) if retry_err.is_unwritable => {
+                            let message = self.mark_unwritable(root_dir, retry_err.kind);
+                            return Ok(CacheWriteResult {
+                                changed: false,
+                                writable: false,
+                                write_error: message,
+                            });
+                        }
+                        Err(retry_err) => return Err(retry_err.command),
+                    };
                     self.commit_written_entry(
                         root_dir,
                         &path,
                         &entry,
                         size_bytes,
-                        write_gen,
-                        cat_gen,
+                        (write_gen, cat_gen),
                         now_ms,
                     )?
                 }
@@ -626,11 +687,19 @@ impl CacheState {
         };
 
         if !committed {
-            return Ok(CacheWriteResult { changed: false });
+            return Ok(CacheWriteResult {
+                changed: false,
+                writable: true,
+                write_error: None,
+            });
         }
 
         self.evict_to_budget_sync(root_dir, &entries_dir, None, now_ms)?;
-        Ok(CacheWriteResult { changed: true })
+        Ok(CacheWriteResult {
+            changed: true,
+            writable: true,
+            write_error: None,
+        })
     }
 
     fn remove_entry_sync(&self, root_dir: &Path, key: &str) -> Result<bool, CommandError> {
@@ -696,19 +765,20 @@ impl CacheState {
                 .settings_lock
                 .lock()
                 .map_err(|_| cache_error("cache settings lock unavailable"))?;
-            let (max_bytes, to_clear) = self.with_inner(root_dir.to_path_buf(), |inner| {
+            let max_bytes = self.with_inner(root_dir.to_path_buf(), |inner| inner.max_bytes)?;
+            let settings_path = root_dir.join("settings.json");
+            // Persist before publishing in-memory changes so failed disk writes never diverge.
+            write_settings_atomic(&settings_path, max_bytes, &normalized)?;
+
+            self.with_inner(root_dir.to_path_buf(), |inner| {
                 let mut changed_disabled = Vec::new();
                 for category in &normalized {
                     inner.bump_category_generation(category);
                     changed_disabled.push(category.clone());
                 }
                 inner.disabled_categories = normalized.clone();
-                (inner.max_bytes, changed_disabled)
-            })?;
-
-            let settings_path = root_dir.join("settings.json");
-            write_settings_atomic(&settings_path, max_bytes, &normalized)?;
-            to_clear
+                changed_disabled
+            })?
         };
 
         for category in to_clear {
@@ -723,6 +793,8 @@ impl CacheState {
             max_bytes: inner.max_bytes,
             used_bytes: inner.index.total_bytes(),
             entry_count: inner.index.len(),
+            writable: !inner.read_only_fallback,
+            write_error: inner.write_error.clone(),
         })
     }
 
@@ -754,11 +826,16 @@ impl CacheState {
                 .lock()
                 .map_err(|_| cache_error("cache settings lock unavailable"))?;
             let disabled_categories = self.with_inner(root_dir.to_path_buf(), |inner| {
-                inner.max_bytes = max_bytes;
                 inner.disabled_categories.clone()
             })?;
             let settings_path = root_dir.join("settings.json");
+            // Persist before mutating `inner.max_bytes` so failed writes leave runtime state intact.
             write_settings_atomic(&settings_path, max_bytes, &disabled_categories)?;
+            self.with_inner(root_dir.to_path_buf(), |inner| {
+                inner.max_bytes = max_bytes;
+                inner.read_only_fallback = false;
+                inner.write_error = None;
+            })?;
         }
         let _ = self.evict_to_budget_sync(root_dir, &entries_dir, Some(max_bytes), now_ms)?;
         let stats = self.stats_sync(root_dir)?;
@@ -777,26 +854,42 @@ impl CacheState {
             );
         }
 
-        let (entries_dir, stats) = self.with_inner(root_dir.to_path_buf(), |inner| {
-            inner.bump_write_generation();
-            inner.index.clear();
-            let stats = CacheStats {
-                max_bytes: inner.max_bytes,
-                used_bytes: 0,
-                entry_count: 0,
-            };
-            (inner.entries_dir.clone(), stats)
-        })?;
+        let entries_dir = self.with_inner(root_dir.to_path_buf(), |inner| inner.entries_dir.clone())?;
 
         if entries_dir.exists() {
             fs::remove_dir_all(&entries_dir)
                 .map_err(|error| cache_error(format!("cache clear failed: {error}")))?;
         }
-        fs::create_dir_all(&entries_dir)
-            .map_err(|error| cache_error(format!("cache directory creation failed: {error}")))?;
+        ensure_private_dir(&entries_dir)?;
+
+        let stats = self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.bump_write_generation();
+            inner.index.clear();
+            inner.read_only_fallback = false;
+            inner.write_error = None;
+            CacheStats {
+                max_bytes: inner.max_bytes,
+                used_bytes: 0,
+                entry_count: 0,
+                writable: true,
+                write_error: None,
+            }
+        })?;
         drop(stripe_guards);
 
-        let _ = self.flush_index_to_disk(root_dir);
+        if let Err(error) = self.flush_index_to_disk(root_dir) {
+            let kind = if error.message.contains("Permission denied") {
+                std::io::ErrorKind::PermissionDenied
+            } else {
+                std::io::ErrorKind::Other
+            };
+            let msg = self.mark_unwritable(root_dir, kind);
+            return Ok(CacheStats {
+                writable: false,
+                write_error: msg,
+                ..stats
+            });
+        }
         Ok(stats)
     }
 
@@ -1041,6 +1134,7 @@ pub async fn cache_clear(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::entry::write_entry_atomic;
     use std::fs::File;
     use std::time::SystemTime;
 
@@ -1268,7 +1362,7 @@ mod tests {
         let entry = CacheEntry::new(lib_key.into(), r#"{"stale":true}"#.into(), Some("library".into()), 300, None);
         let size = write_entry_atomic(&path, &entry).unwrap();
         let committed = store
-            .commit_written_entry(&root, &path, &entry, size, write_gen, stale_gen, 300)
+            .commit_written_entry(&root, &path, &entry, size, (write_gen, stale_gen), 300)
             .unwrap();
         assert!(!committed, "stale generation write must abort commit");
         assert!(!path.exists(), "aborted mid-flight write must delete staged file");
@@ -1308,6 +1402,18 @@ mod tests {
         let (disk_max, disk_disabled) = read_settings_from_disk(&root.join("settings.json"));
         assert_eq!(disk_max, expected_max);
         assert_eq!(disk_disabled, expected_disabled);
+
+        // If persisting settings.json fails, runtime max_bytes and disabled_categories must stay unchanged.
+        let settings_path = root.join("settings.json");
+        fs::remove_file(&settings_path).unwrap();
+        fs::create_dir_all(&settings_path).unwrap();
+        assert!(reopened.set_max_bytes_sync(&root, 64 * 1024 * 1024, 900).is_err());
+        assert_eq!(reopened.stats_sync(&root).unwrap().max_bytes, expected_max);
+        assert!(reopened.set_disabled_categories_sync(&root, vec![]).is_err());
+        let actual_disabled = reopened
+            .with_inner(root.clone(), |inner| inner.disabled_categories.clone())
+            .unwrap();
+        assert_eq!(actual_disabled, expected_disabled);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1380,5 +1486,93 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_write_does_not_evict_existing_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("perm-denied-no-evict");
+        let store = CacheState::default();
+        let entries_dir = root.join("entries");
+        store
+            .set_entry_sync(&root, "youtube-music:track:v1:keep".into(), "{}".into(), None, None, 100)
+            .unwrap();
+        assert_eq!(store.stats_sync(&root).unwrap().entry_count, 1);
+
+        // Make entries_dir read-only; if running as root in a container, skip assertion cleanly.
+        fs::set_permissions(&entries_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let probe_blocked = fs::write(entries_dir.join("probe.tmp"), b"x").is_err();
+        if probe_blocked {
+            let res = store
+                .set_entry_sync(
+                    &root,
+                    "youtube-music:track:v1:fail".into(),
+                    "{}".into(),
+                    None,
+                    None,
+                    200,
+                )
+                .unwrap();
+            assert!(!res.changed);
+            assert!(!res.writable);
+            let msg = res.write_error.expect("user-readable error message must be present");
+            assert!(
+                msg.contains(&root.display().to_string()),
+                "error message must name the cache folder path: {msg}"
+            );
+            let stats = store.stats_sync(&root).unwrap();
+            assert!(!stats.writable);
+            assert!(stats.write_error.is_some());
+            assert_eq!(
+                stats.entry_count,
+                1,
+                "permission error must not trigger cache eviction"
+            );
+        }
+
+        fs::set_permissions(&entries_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_clear_preserves_unwritable_state_and_init_fails_closed_on_blocked_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Failing clear_all_sync must NOT clear read_only_fallback / write_error.
+        let root = temp_root("failed-clear-keeps-ro");
+        let store = CacheState::default();
+        let entries_dir = root.join("entries");
+        store
+            .set_entry_sync(&root, "youtube-music:track:v1:c1".into(), "{}".into(), None, None, 100)
+            .unwrap();
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+        let probe_blocked = fs::write(root.join("probe.tmp"), b"x").is_err();
+        if probe_blocked {
+            let _ = store.mark_unwritable(&root, std::io::ErrorKind::PermissionDenied);
+            let clear_res = store.clear_all_sync(&root);
+            assert!(clear_res.is_err(), "clear must fail when root_dir is unwritable");
+            let stats = store.stats_sync(&root).unwrap();
+            assert!(!stats.writable, "failed clear must keep writable=false");
+            assert!(stats.write_error.is_some(), "failed clear must preserve write_error");
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        // 2. Cold start inside an unwritable parent must fail closed rather than ignoring dir errors.
+        let parent = temp_root("blocked-init");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let init_blocked = fs::write(parent.join("probe.tmp"), b"x").is_err();
+        if init_blocked {
+            let fresh_store = CacheState::default();
+            let err = fresh_store.stats_sync(&parent.join("data-cache-v1"));
+            assert!(err.is_err(), "init must fail closed when cache dir cannot be created");
+        }
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&parent);
+        let _ = entries_dir;
     }
 }

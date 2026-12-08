@@ -51,6 +51,10 @@ export function getCacheStats(): Promise<CacheStats> {
   return cacheStore.getStats();
 }
 
+export function getCacheStorageStatus() {
+  return cacheStore.getStorageStatus();
+}
+
 export function getCacheCategoryStats() {
   return cacheStore.getCategoryStats();
 }

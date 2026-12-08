@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{replace_file, CommandError};
+use crate::CommandError;
 
 use super::entry::{
-    hash_bytes, hash_key, read_entry, system_time_to_ms, unique_temp_path, CacheEntry,
+    hash_bytes, hash_key, read_entry, system_time_to_ms, write_bytes_atomic, CacheEntry,
     MAX_CACHE_KEY_BYTES,
 };
 
@@ -423,37 +422,11 @@ impl CacheIndex {
         Ok(index)
     }
 
-    /// Writes pre-encoded index bytes to `index.bin` using a unique temp file so callers can
+    /// Writes pre-encoded index bytes to `index.bin` using an owner-only temp file so callers can
     /// encode under a lock, release the lock, and perform disk I/O lock-free.
     pub fn write_encoded_atomic(root_dir: &Path, bytes: &[u8]) -> Result<(), CommandError> {
-        fs::create_dir_all(root_dir).map_err(|error| CommandError {
-            message: format!("cache root creation failed: {error}"),
-        })?;
         let path = Self::index_path(root_dir);
-        let temp_path = unique_temp_path(&path);
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = File::create(&temp_path)?;
-            file.write_all(bytes)?;
-            file.flush()?;
-            Ok(())
-        })();
-
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(CommandError {
-                message: format!("cache index write failed: {error}"),
-            });
-        }
-
-        if let Err(error) = replace_file(&temp_path, &path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(CommandError {
-                message: format!("cache index finalize failed: {error}"),
-            });
-        }
-
-        Ok(())
+        write_bytes_atomic(&path, bytes, "cache index")
     }
 
     pub fn save_atomic(&mut self, root_dir: &Path) -> Result<(), CommandError> {
@@ -637,7 +610,7 @@ mod tests {
         );
         let size = write_entry_atomic(&path, &entry).unwrap();
         let old_mtime = SystemTime::now() - Duration::from_secs(3600);
-        File::options().write(true).open(&path).unwrap().set_modified(old_mtime).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(old_mtime).unwrap();
         let expected_mtime = fs::metadata(&path).unwrap().modified().unwrap();
 
         let mut index = CacheIndex::new();
