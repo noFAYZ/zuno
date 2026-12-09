@@ -13,7 +13,11 @@ export {
   createTauriCacheBackend,
   DEFAULT_CACHE_SIZE_GB,
   DEFAULT_CACHE_SIZE_MB,
+  getActiveCacheScope,
+  setActiveCacheScope,
   setCacheLowMemoryMode,
+  subscribeActiveCacheScope,
+  useActiveCacheScope,
 } from "./cache/store";
 export type { CacheBackend } from "./cache/store";
 

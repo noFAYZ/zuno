@@ -1,6 +1,11 @@
 export {};
 
-import { BoundedMemoryMap } from "./boundedMemoryMap";
+import {
+  BoundedMemoryMap,
+  clearAllRegisteredMemoryCaches,
+  registerMemoryCache,
+  setRegisteredMemoryCachesLowMemoryMode,
+} from "./boundedMemoryMap";
 
 function check(condition: boolean, message: string): void {
   if (!condition) throw new Error(`FAILED: ${message}`);
@@ -45,3 +50,22 @@ equal(map.has("acct:b:3"), true, "unrelated account untouched");
 map.trim(true);
 equal(map.size, 0, "aggressive trim clears map");
 equal(map.weight, 0, "aggressive trim zeroes weight");
+
+// Late-registered caches inherit active global low-memory mode immediately.
+setRegisteredMemoryCachesLowMemoryMode(true);
+const lateMap = new BoundedMemoryMap<string>({
+  maxEntries: 10,
+  lowMemoryMaxEntries: 2,
+});
+const unregisterLate = registerMemoryCache(lateMap);
+lateMap.set("k1", "1");
+lateMap.set("k2", "2");
+lateMap.set("k3", "3");
+equal(lateMap.size, 2, "late-registered map inherits global low-memory cap");
+equal(lateMap.has("k1"), false, "coldest evicted under inherited low-memory cap");
+clearAllRegisteredMemoryCaches("other:");
+equal(lateMap.size, 2, "non-matching prefix leaves entries");
+clearAllRegisteredMemoryCaches();
+equal(lateMap.size, 0, "clearAll clears registered maps");
+unregisterLate();
+setRegisteredMemoryCachesLowMemoryMode(false);

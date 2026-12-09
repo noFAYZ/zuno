@@ -154,9 +154,13 @@ interface RegisteredMemoryCache {
 }
 
 const registeredCaches = new Set<RegisteredMemoryCache>();
+let globalLowMemoryMode = false;
 
 export function registerMemoryCache(cache: RegisteredMemoryCache): () => void {
   registeredCaches.add(cache);
+  if (globalLowMemoryMode) {
+    cache.setLowMemoryMode(true);
+  }
   return () => {
     registeredCaches.delete(cache);
   };
@@ -170,6 +174,7 @@ export function clearAllRegisteredMemoryCaches(prefix?: string): void {
 }
 
 export function setRegisteredMemoryCachesLowMemoryMode(enabled: boolean): void {
+  globalLowMemoryMode = enabled;
   for (const cache of registeredCaches) {
     cache.setLowMemoryMode(enabled);
   }

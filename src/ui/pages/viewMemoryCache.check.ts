@@ -1,0 +1,206 @@
+/**
+ * Self-check for ArtistView and HomePage bounded memory caches, exact key parsing,
+ * reactive scope notifications, low-memory caps, and in-flight account-switch race guards.
+ */
+export {};
+
+import type { ArtistPage, Track } from "../../datasource/types";
+import {
+  emitCacheInvalidation,
+  setActiveCacheScope,
+  setCacheLowMemoryMode,
+  subscribeActiveCacheScope,
+} from "../../internal/cache";
+import {
+  ARTIST_PAGE_LOW_MEMORY_ENTRIES,
+  ARTIST_PAGE_MAX_ENTRIES,
+  SUGGESTION_LOW_MEMORY_ENTRIES,
+  SUGGESTION_MAX_ENTRIES,
+  canCommitScopedResult,
+  createArtistPageMemoryStore,
+  createSuggestionMemoryStore,
+  makeScopedArtistKey,
+  makeSuggestionCacheKey,
+  parseScopedArtistKey,
+} from "./viewMemoryCache";
+
+function check(condition: boolean, message: string): void {
+  if (!condition) throw new Error(`FAILED: ${message}`);
+}
+
+function equal(actual: unknown, expected: unknown, message: string): void {
+  check(actual === expected, `${message}: expected ${String(expected)}, got ${String(actual)}`);
+}
+
+const makeArtistPage = (id: string, name: string): ArtistPage => ({
+  artist: { id, name },
+  subscribed: false,
+  popularSongs: [],
+  allSongs: [],
+  releases: [],
+  playlists: [],
+});
+
+const makeTrack = (id: string): Track => ({
+  id,
+  source: "youtube",
+  title: id,
+  artist: "Artist",
+});
+
+// --- 1. Reactive scope subscriptions -------------------------------------------------------
+
+let scopeChanges = 0;
+const unsubScope = subscribeActiveCacheScope(() => {
+  scopeChanges += 1;
+});
+setActiveCacheScope("guest");
+equal(scopeChanges, 0, "setting same scope does not fire listeners");
+setActiveCacheScope("slot1--aaa");
+equal(scopeChanges, 1, "changing scope fires reactive listeners");
+setActiveCacheScope("slot1--aaa");
+equal(scopeChanges, 1, "redundant scope update does not re-fire");
+unsubScope();
+
+// --- 2. Exact artist key encoding & invalidation (no false-positive suffix matches) --------
+
+const artistStore = createArtistPageMemoryStore();
+setActiveCacheScope("slot1--UCtarget");
+const scopeWithColonKey = makeScopedArtistKey("UCother", "slot:with:colon::UCtarget");
+const parsed = parseScopedArtistKey(scopeWithColonKey);
+equal(parsed?.scope, "slot:with:colon::UCtarget", "parses scope with colons intact");
+equal(parsed?.artistId, "UCother", "parses artistId intact");
+
+artistStore.setIfScopeCurrent("UCother", "slot1--UCtarget", makeArtistPage("UCother", "Other"));
+artistStore.setIfScopeCurrent("UCtarget", "slot1--UCtarget", makeArtistPage("UCtarget", "Target"));
+
+emitCacheInvalidation({ type: "artist", artistId: "UCtarget" }, "mutation");
+equal(
+  artistStore.has("UCtarget", "slot1--UCtarget"),
+  false,
+  "matching artistId entry invalidated",
+);
+equal(
+  artistStore.has("UCother", "slot1--UCtarget"),
+  true,
+  "unrelated artist whose scope contains target ID is NOT invalidated",
+);
+
+// --- 3. Simultaneous account-switch, low-memory mode, and in-flight artist load ------------
+
+setCacheLowMemoryMode(false);
+artistStore.clear();
+setActiveCacheScope("acct-a");
+
+const artistRequestScope = "acct-a";
+let resolveInFlightArtist!: (page: ArtistPage) => void;
+const inFlightArtist = new Promise<ArtistPage>((resolve) => {
+  resolveInFlightArtist = resolve;
+});
+
+// While Artist A is in flight, toggle low-memory mode and switch accounts to acct-b.
+setCacheLowMemoryMode(true);
+setActiveCacheScope("acct-b");
+emitCacheInvalidation({ type: "account", accountId: "acct-b" }, "account-switch");
+
+resolveInFlightArtist(makeArtistPage("UC1", "Old Account Artist"));
+const resolvedArtist = await inFlightArtist;
+
+equal(
+  canCommitScopedResult(artistRequestScope),
+  false,
+  "stale artist load cannot commit UI state after account switch",
+);
+equal(
+  artistStore.setIfScopeCurrent("UC1", artistRequestScope, resolvedArtist),
+  false,
+  "stale artist load cannot write to memory cache after account switch",
+);
+equal(artistStore.has("UC1", "acct-a"), false, "acct-a artist cache stays empty");
+
+// Low-memory cap holds at 5 entries, then expands back to 20 when disabled.
+for (let i = 0; i < ARTIST_PAGE_LOW_MEMORY_ENTRIES + 3; i += 1) {
+  artistStore.setIfScopeCurrent(`UC-low-${i}`, "acct-b", makeArtistPage(`UC-low-${i}`, `A${i}`));
+}
+equal(
+  artistStore.map.size,
+  ARTIST_PAGE_LOW_MEMORY_ENTRIES,
+  "artist store enforces low-memory cap (5)",
+);
+
+setCacheLowMemoryMode(false);
+artistStore.clear();
+for (let i = 0; i < ARTIST_PAGE_MAX_ENTRIES + 3; i += 1) {
+  artistStore.setIfScopeCurrent(`UC-hi-${i}`, "acct-b", makeArtistPage(`UC-hi-${i}`, `A${i}`));
+}
+equal(
+  artistStore.map.size,
+  ARTIST_PAGE_MAX_ENTRIES,
+  "artist store enforces default cap (20)",
+);
+
+// --- 4. Simultaneous account-switch, low-memory mode, and in-flight Home suggestions -------
+
+const suggestionStore = createSuggestionMemoryStore();
+setCacheLowMemoryMode(false);
+setActiveCacheScope("acct-1");
+
+const oldHomeScope = "acct-1";
+const oldHomeKey = makeSuggestionCacheKey(oldHomeScope, "tab-1", ["t1", "t2"], "ready");
+let resolveHomeLoad!: (tracks: Track[]) => void;
+const homeLoad = new Promise<Track[]>((resolve) => {
+  resolveHomeLoad = resolve;
+});
+suggestionStore.loads.set(oldHomeKey, homeLoad);
+
+// Simultaneously shrink to low-memory mode and switch to acct-2 before loadId changes.
+setCacheLowMemoryMode(true);
+setActiveCacheScope("acct-2");
+emitCacheInvalidation({ type: "account", accountId: "acct-2" }, "account-switch");
+
+equal(suggestionStore.loads.size, 0, "account switch clears pending suggestionLoads map");
+
+resolveHomeLoad([makeTrack("old-rec-1")]);
+const oldTracks = await homeLoad;
+equal(
+  canCommitScopedResult(oldHomeScope),
+  false,
+  "Home UI guard rejects stale-scope setSuggestions even if loadId has not bumped yet",
+);
+equal(
+  suggestionStore.setIfScopeCurrent(oldHomeKey, oldHomeScope, oldTracks, true),
+  false,
+  "Home memory cache rejects stale-scope write",
+);
+equal(suggestionStore.has(oldHomeKey), false, "old account suggestions are not stored");
+
+// Low-memory cap holds at 8 entries, then restores to 20 when disabled.
+for (let i = 0; i < SUGGESTION_LOW_MEMORY_ENTRIES + 4; i += 1) {
+  const k = makeSuggestionCacheKey("acct-2", `tab-${i}`, [`seed-${i}`], "ready");
+  suggestionStore.setIfScopeCurrent(k, "acct-2", [makeTrack(`s-${i}`)], true);
+}
+equal(
+  suggestionStore.cache.size,
+  SUGGESTION_LOW_MEMORY_ENTRIES,
+  "suggestion store enforces low-memory cap (8)",
+);
+
+setCacheLowMemoryMode(false);
+suggestionStore.clear();
+for (let i = 0; i < SUGGESTION_MAX_ENTRIES + 4; i += 1) {
+  const k = makeSuggestionCacheKey("acct-2", `tab-${i}`, [`seed-${i}`], "ready");
+  suggestionStore.setIfScopeCurrent(k, "acct-2", [makeTrack(`s-${i}`)], true);
+}
+equal(
+  suggestionStore.cache.size,
+  SUGGESTION_MAX_ENTRIES,
+  "suggestion store enforces default cap (20)",
+);
+
+// Clean up shared global state.
+artistStore.dispose();
+suggestionStore.dispose();
+setCacheLowMemoryMode(false);
+setActiveCacheScope("guest");
+
+console.log("viewMemoryCache: ok");

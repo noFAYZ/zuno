@@ -30,6 +30,8 @@ import { useNowPlaying } from "../hooks/useNowPlaying";
 import { usePlaylistContextMenu } from "../components/PlaylistContextMenu";
 import { useTrackContextMenu } from "../components/TrackContextMenu";
 import { loadFailedMessage } from "../../internal/connectivity";
+import { useActiveCacheScope } from "../../internal/cache";
+import { artistPageMemoryStore, canCommitScopedResult } from "./viewMemoryCache";
 
 type ReleaseFilter = "all" | "album" | "single" | "ep";
 
@@ -66,13 +68,12 @@ const POPULAR_PREVIEW_COUNT = 6;
  * every remount reset `page` to null and repainted the header from the nav-prop `artist` alone,
  * which for the common case — arriving via ArtistLinks on a track/album row — is an
  * `{id, name}` stub with no artworkUrl at all: the avatar dropped to its placeholder every time
- * you came back, however briefly. Seeding from here instead means a remount of an artist you've
+ * you came back, however briefly. Seeding from here instead means a remounted of an artist you've
  * already viewed repaints instantly while the background refresh below catches it up.
  *
- * ponytail: unbounded for the session — an ArtistPage is small and even a long session visiting
- * hundreds of artists is a non-issue; add an eviction if that stops being true.
+ * Backed by `artistPageMemoryStore` (`20` entries default / `5` in Paper-PC mode), account-scoped
+ * and cleared on `clearCache()`, account switches, or artist invalidations.
  */
-const artistPageMemory = new Map<string, ArtistPage>();
 
 export function ArtistView({
   artist,
@@ -90,6 +91,7 @@ export function ArtistView({
   const { openPlaylistPicker, openTrackMenu } = useTrackContextMenu();
   const { openPlaylistMenu, openAlbumMenu } = usePlaylistContextMenu();
   const { currentTrackId, isPlaying, isLoading: isPlayerLoading } = useNowPlaying();
+  const accountScope = useActiveCacheScope();
   /*
    * Seeded from the remembered page, not always null.
    *
@@ -102,11 +104,11 @@ export function ArtistView({
    * right data on the very first render, flash or race no longer possible.
    */
   const [page, setPage] = useState<ArtistPage | null>(
-    () => (artist ? artistPageMemory.get(artist.id) ?? null : null),
+    () => (artist ? artistPageMemoryStore.get(artist.id, accountScope) : null),
   );
   const [showAllSongs, setShowAllSongs] = useState(false);
   const [isLoading, setIsLoading] = useState(
-    () => !(artist && artistPageMemory.has(artist.id)),
+    () => !(artist && artistPageMemoryStore.has(artist.id, accountScope)),
   );
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<ReleaseFilter>("all");
@@ -125,35 +127,38 @@ export function ArtistView({
   useEffect(() => {
     if (!artist) return;
     let active = true;
-    // Whatever this artist last resolved to, if anything — shown immediately while the fetch
-    // below refreshes it, rather than dropping back to the artwork-less nav stub.
-    const remembered = artistPageMemory.get(artist.id) ?? null;
+    const requestScope = accountScope;
+    // Whatever this artist last resolved to for this scope, if anything — shown immediately while
+    // the fetch below refreshes it, rather than dropping back to the artwork-less nav stub.
+    const remembered = artistPageMemoryStore.get(artist.id, requestScope);
     setPage(remembered);
     setIsLoading(!remembered);
     setError(null);
     setFilter("all");
     setShowAllSongs(false);
     void libraryController.getArtist(artist.id, (updated) => {
-      if (!active) return;
+      if (!active || !canCommitScopedResult(requestScope)) return;
       setPage(updated);
-      artistPageMemory.set(artist.id, updated);
+      artistPageMemoryStore.setIfScopeCurrent(artist.id, requestScope, updated);
     })
       .then((result) => {
-        if (!active) return;
+        if (!active || !canCommitScopedResult(requestScope)) return;
         setPage(result);
-        artistPageMemory.set(artist.id, result);
+        artistPageMemoryStore.setIfScopeCurrent(artist.id, requestScope, result);
       })
       .catch(() => {
         // A remembered page is still good to show; only a cold load has nothing to fall back to.
-        if (active && !remembered) setError(loadFailedMessage("Unable to load this artist."));
+        if (active && canCommitScopedResult(requestScope) && !remembered) {
+          setError(loadFailedMessage("Unable to load this artist."));
+        }
       })
       .finally(() => {
-        if (active) setIsLoading(false);
+        if (active && canCommitScopedResult(requestScope)) setIsLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [artist, libraryController]);
+  }, [artist, libraryController, accountScope]);
 
   const releaseTypes = useMemo(
     () => new Set(page?.releases.map((release) => release.releaseType) ?? []),

@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { logInternalWarn } from "../logging";
 import { BoundedMemoryMap, clearAllRegisteredMemoryCaches, registerMemoryCache, setRegisteredMemoryCachesLowMemoryMode, trimAllRegisteredMemoryCaches } from "./boundedMemoryMap";
@@ -550,6 +551,37 @@ export class CacheStore {
 }
 
 export const cacheStore = new CacheStore(undefined, undefined, { syncRequestGuard: true });
+
+let activeCacheScope = "guest";
+const activeCacheScopeListeners = new Set<() => void>();
+
+export function getActiveCacheScope(): string {
+  return activeCacheScope;
+}
+
+export function setActiveCacheScope(scope: string | null | undefined): void {
+  const normalized = scope?.trim() || "guest";
+  if (normalized === activeCacheScope) return;
+  activeCacheScope = normalized;
+  for (const listener of [...activeCacheScopeListeners]) {
+    listener();
+  }
+}
+
+export function subscribeActiveCacheScope(listener: () => void): () => void {
+  activeCacheScopeListeners.add(listener);
+  return () => {
+    activeCacheScopeListeners.delete(listener);
+  };
+}
+
+export function useActiveCacheScope(): string {
+  return useSyncExternalStore(
+    subscribeActiveCacheScope,
+    getActiveCacheScope,
+    getActiveCacheScope,
+  );
+}
 
 export function setCacheLowMemoryMode(enabled: boolean): void {
   setRegisteredMemoryCachesLowMemoryMode(enabled);

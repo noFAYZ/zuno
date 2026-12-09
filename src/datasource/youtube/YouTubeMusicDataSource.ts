@@ -20,6 +20,7 @@ import {
   getCachedJson,
   invalidateCachePrefix,
   removeCachedKey,
+  setActiveCacheScope,
   setCachedJson,
   youtubeRequestGuard,
 } from "../../internal/cache";
@@ -807,6 +808,7 @@ export class YouTubeMusicDataSource extends DataSource {
     const scope = this.getActiveCacheScope();
     const previousScope = this.lastSyncedScope;
     this.lastSyncedScope = scope;
+    setActiveCacheScope(scope);
     setMembershipAccountScope(scope);
     if (options.emitIfChanged && previousScope !== null && previousScope !== scope) {
       this.playlistPageSessions.clear();
