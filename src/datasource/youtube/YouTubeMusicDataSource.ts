@@ -13,12 +13,13 @@ import { ClientType, Innertube, Platform, Types, YTNodes } from "youtubei.js";
 import { getAppSetting, removeAppSetting, setAppSetting } from "../../internal/appSettings";
 import { createSerialQueue } from "../../internal/asyncQueue";
 import {
+  CacheStore,
   cacheStore,
   emitCacheInvalidation,
-  getCacheEntryWithMeta,
   getCachePolicy,
   getCachedJson,
   invalidateCachePrefix,
+  registerMemoryCache,
   removeCachedKey,
   setActiveCacheScope,
   setCachedJson,
@@ -180,7 +181,9 @@ type PlaylistPageSession = {
   playlistPage: YouTubeMusicPlaylistPage;
   seenTrackIds: Set<string>;
   accumulatedTracks: Track[];
+  pageIndex: number;
   startEpoch: number;
+  startAccountEpoch: number;
   cacheKey: string;
   expiresAt: number;
 };
@@ -408,12 +411,38 @@ const SELECTED_ACCOUNT_STORAGE_KEY = "youtube-music:selected-account";
 const ARTIST_CACHE_VERSION = "v10";
 const ARTIST_SUBSCRIPTION_OVERRIDE_MS = 60_000;
 const PLAYLIST_PAGE_SESSION_TTL_MS = 10 * 60_000;
+const PLAYLIST_PAGE_SESSION_LOW_MEMORY_TTL_MS = 5 * 60_000;
 const MAX_PLAYLIST_PAGE_SESSIONS = 4;
+const PLAYLIST_CONTINUATION_MIN_PACE_MS = 150;
+const PLAYLIST_CONTINUATION_MAX_PACE_MS = 300;
 // v7: playlist snapshots are committed atomically once all pages complete, never partial/merged.
 const PLAYLIST_TRACK_CACHE_VERSION = "v7";
 const PLAYLIST_EMPTY_RETRY_DELAYS_MS = [0, 600, 1_500];
 
+export function buildPlaylistPageKey(playlistId: string, pageIndex = 1): string {
+  const safeIndex = Math.max(1, Math.floor(pageIndex));
+  return `${playlistId}:p${safeIndex}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+}
+
+export function parsePlaylistPageIndex(pageKey: string): number {
+  const match = pageKey.match(/:p(\d+):/);
+  if (!match) return 1;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+}
+
+export function computeContinuationPaceDelayMs(randomValue = Math.random()): number {
+  const clamped = Math.min(0.9999, Math.max(0, randomValue));
+  const span = PLAYLIST_CONTINUATION_MAX_PACE_MS - PLAYLIST_CONTINUATION_MIN_PACE_MS + 1;
+  return PLAYLIST_CONTINUATION_MIN_PACE_MS + Math.floor(clamped * span);
+}
+
 class YouTubeMusicAuthError extends AuthExpiredError {}
+
+export interface YouTubeMusicDataSourceOptions {
+  store?: CacheStore;
+  paceContinuation?: () => Promise<void>;
+}
 
 export class YouTubeMusicDataSource extends DataSource {
   private musicClientPromise: Promise<Innertube> | null = null;
@@ -455,19 +484,55 @@ export class YouTubeMusicDataSource extends DataSource {
    * `undefined` means "not read yet"; `null` is a real, resolved "no preference".
    */
   private preferredAccountKeyCache: string | null | undefined;
-  private activeSlotId: string | null = null;
+  protected activeSlotId: string | null = null;
   private lastSyncedScope: string | null = null;
   private resolvedChannelKeyOverride: string | null = null;
   private accountContextResolved = false;
-  private accountEpoch = 0;
+  protected accountEpoch = 0;
   private libraryRefreshEpoch: number | null = null;
   private libraryRefreshPromise: Promise<LibrarySnapshot> | null = null;
-  private readonly playlistPageSessions = new Map<string, PlaylistPageSession>();
+  protected readonly playlistPageSessions = new Map<string, PlaylistPageSession>();
   private readonly artistSubscriptionOverrides = new Map<string, { subscribed: boolean; expiresAt: number }>();
+  private readonly store: CacheStore;
+  private readonly paceContinuationOverride?: () => Promise<void>;
 
-  constructor() {
+  constructor(options: YouTubeMusicDataSourceOptions = {}) {
     super();
+    this.store = options.store ?? cacheStore;
+    this.paceContinuationOverride = options.paceContinuation;
     this.setupJavaScriptEvaluator();
+    registerMemoryCache({
+      clear: () => {
+        this.playlistPageSessions.clear();
+      },
+      deleteByPrefix: () => 0,
+      setLowMemoryMode: () => {
+        this.pruneExpiredPlaylistPageSessions();
+        this.trimExpiredArtistSubscriptionOverrides();
+      },
+      trim: (aggressive) => {
+        if (aggressive) {
+          this.trimMemory();
+        } else {
+          this.pruneExpiredPlaylistPageSessions();
+          this.trimExpiredArtistSubscriptionOverrides();
+        }
+      },
+    });
+  }
+
+  trimMemory(): void {
+    this.playlistPageSessions.clear();
+    this.trimExpiredArtistSubscriptionOverrides();
+  }
+
+  private trimExpiredArtistSubscriptionOverrides(): void {
+    const now = Date.now();
+    for (const [artistId, entry] of this.artistSubscriptionOverrides) {
+      if (entry.expiresAt <= now) {
+        this.artistSubscriptionOverrides.delete(artistId);
+      }
+    }
   }
 
   private setupJavaScriptEvaluator() {
@@ -545,7 +610,7 @@ export class YouTubeMusicDataSource extends DataSource {
     return client;
   }
 
-  private getMusicClient(): Promise<Innertube> {
+  protected getMusicClient(): Promise<Innertube> {
     if (!this.musicClientPromise) {
       logInternalInfo("YouTubeMusicDataSource.getMusicClient creating client");
       const promise = this.createMusicClient(true);
@@ -804,7 +869,7 @@ export class YouTubeMusicDataSource extends DataSource {
     );
   }
 
-  private syncMembershipAndScope(options: { emitIfChanged?: boolean } = {}): string {
+  protected syncMembershipAndScope(options: { emitIfChanged?: boolean } = {}): string {
     const scope = this.getActiveCacheScope();
     const previousScope = this.lastSyncedScope;
     this.lastSyncedScope = scope;
@@ -836,7 +901,7 @@ export class YouTubeMusicDataSource extends DataSource {
     }
   }
 
-  private async ensureAccountContext(): Promise<void> {
+  protected async ensureAccountContext(): Promise<void> {
     await ensureLegacyCacheMigrated();
     if (this.accountContextResolved) return;
     this.accountContextResolved = true;
@@ -2180,10 +2245,24 @@ export class YouTubeMusicDataSource extends DataSource {
     return tracks;
   }
 
-  private async collectPlaylistTracks(client: Innertube, playlistId: string): Promise<Track[]> {
+  private async waitForPlaylistContinuationPace(): Promise<void> {
+    if (this.paceContinuationOverride) {
+      await this.paceContinuationOverride();
+      return;
+    }
+    const delayMs = computeContinuationPaceDelayMs();
+    await new Promise<void>((resolve) => globalThis.setTimeout(resolve, delayMs));
+  }
+
+  private async collectPlaylistTracksResult(
+    client: Innertube,
+    playlistId: string,
+    options: { allowPartialOnContinuationError?: boolean } = {},
+  ): Promise<{ tracks: Track[]; complete: boolean }> {
     const browseId = playlistId.startsWith("VL") ? playlistId : `VL${playlistId}`;
     let page = await this.executeMusicBrowse(client, { browseId });
     let pageCount = 0;
+    let complete = true;
     const items: MusicItem[] = [];
     const seenContinuations = new Set<string>();
 
@@ -2195,6 +2274,7 @@ export class YouTubeMusicDataSource extends DataSource {
       const continuation = this.getMusicContinuation(client, page);
       if (!continuation) break;
       if (seenContinuations.has(continuation.key)) {
+        complete = false;
         logInternalWarn("YouTubeMusicDataSource.collectPlaylistTracks repeated page", {
           playlistId,
           pageCount,
@@ -2204,11 +2284,17 @@ export class YouTubeMusicDataSource extends DataSource {
       }
 
       seenContinuations.add(continuation.key);
+      await this.waitForPlaylistContinuationPace();
       try {
         page = await continuation.load();
       } catch (error) {
-        // Keep the pages already read: a long playlist that loses one request mid-walk is
-        // still mostly here, and throwing would fail the whole library sync over it.
+        if (!options.allowPartialOnContinuationError) {
+          throw error;
+        }
+        // Liked Songs inside a full library sync prefers keeping partial tracks in memory
+        // rather than failing the entire sync, while `complete = false` prevents overwriting
+        // a previously complete `LM` disk snapshot.
+        complete = false;
         logInternalWarn("YouTubeMusicDataSource.collectPlaylistTracks continuation failed", {
           playlistId,
           pageCount,
@@ -2228,7 +2314,13 @@ export class YouTubeMusicDataSource extends DataSource {
       browseId,
       pageCount,
       trackCount: tracks.length,
+      complete,
     });
+    return { tracks, complete };
+  }
+
+  private async collectPlaylistTracks(client: Innertube, playlistId: string): Promise<Track[]> {
+    const { tracks } = await this.collectPlaylistTracksResult(client, playlistId);
     return tracks;
   }
 
@@ -2242,12 +2334,12 @@ export class YouTubeMusicDataSource extends DataSource {
     client: Innertube,
     playlistId: string,
     source: string,
-  ): Promise<Track[]> {
+  ): Promise<{ tracks: Track[]; complete: boolean }> {
     for (let attempt = 0; attempt < PLAYLIST_EMPTY_RETRY_DELAYS_MS.length; attempt += 1) {
       await this.waitForPlaylistEmptyRetry(attempt);
 
-      const tracks = await this.collectPlaylistTracks(client, playlistId);
-      if (tracks.length > 0) return tracks;
+      const result = await this.collectPlaylistTracksResult(client, playlistId);
+      if (result.tracks.length > 0) return result;
 
       const browseId = playlistId.startsWith("VL") ? playlistId : `VL${playlistId}`;
       logInternalWarn("YouTubeMusicDataSource.collectPlaylistTracksWithEmptyRetries retrying empty response", {
@@ -2265,14 +2357,26 @@ export class YouTubeMusicDataSource extends DataSource {
         );
       }
       const fallbackTracks = await this.collectAllTracks(client, response);
-      if (fallbackTracks.length > 0) return fallbackTracks;
+      if (fallbackTracks.length > 0) return { tracks: fallbackTracks, complete: true };
     }
 
-    return [];
+    return { tracks: [], complete: true };
   }
 
-  private createPlaylistPageKey(playlistId: string): string {
-    return `${playlistId}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+  private getPlaylistPageSessionTtlMs(): number {
+    return this.store.isLowMemoryMode()
+      ? PLAYLIST_PAGE_SESSION_LOW_MEMORY_TTL_MS
+      : PLAYLIST_PAGE_SESSION_TTL_MS;
+  }
+
+  private storePlaylistPageSession(sessionKey: string, session: PlaylistPageSession): void {
+    this.playlistPageSessions.delete(sessionKey);
+    while (this.playlistPageSessions.size >= MAX_PLAYLIST_PAGE_SESSIONS) {
+      const oldestKey = this.playlistPageSessions.keys().next().value;
+      if (!oldestKey) break;
+      this.playlistPageSessions.delete(oldestKey);
+    }
+    this.playlistPageSessions.set(sessionKey, session);
   }
 
   private pruneExpiredPlaylistPageSessions() {
@@ -2331,12 +2435,12 @@ export class YouTubeMusicDataSource extends DataSource {
     const category = this.getPlaylistCategory(playlistId);
     if (
       options.expectedEpoch !== undefined
-      && !cacheStore.isKeyEpochCurrent(cacheKey, options.expectedEpoch, category)
+      && !this.store.isKeyEpochCurrent(cacheKey, options.expectedEpoch, category)
     ) {
       return false;
     }
     const deduped = this.uniqueById(tracks);
-    const changed = await setCachedJson(cacheKey, deduped, {
+    const changed = await this.store.setJson(cacheKey, deduped, {
       category,
       expectedEpoch: options.expectedEpoch,
     });
@@ -2352,10 +2456,10 @@ export class YouTubeMusicDataSource extends DataSource {
     expectedEpoch?: number,
   ): Promise<void> {
     const category = this.getPlaylistCategory(playlist.id);
-    if (expectedEpoch !== undefined && !cacheStore.isKeyEpochCurrent(cacheKey, expectedEpoch, category)) {
+    if (expectedEpoch !== undefined && !this.store.isKeyEpochCurrent(cacheKey, expectedEpoch, category)) {
       return;
     }
-    await removeCachedKey(cacheKey);
+    await this.store.removeKey(cacheKey);
     reconcilePlaylistTrackMembership(playlist, []);
     emitCacheInvalidation({ type: "playlist", playlistId: playlist.id }, "refresh");
     if (category === "liked-songs") {
@@ -2563,8 +2667,13 @@ export class YouTubeMusicDataSource extends DataSource {
   private async getLikedSongs(client: Innertube): Promise<{
     playlist: Playlist;
     tracks: Track[];
+    complete: boolean;
   }> {
-    const tracks = await this.collectPlaylistTracks(client, LIKED_SONGS_PLAYLIST_ID);
+    const { tracks, complete } = await this.collectPlaylistTracksResult(
+      client,
+      LIKED_SONGS_PLAYLIST_ID,
+      { allowPartialOnContinuationError: true },
+    );
 
     return {
       playlist: {
@@ -2574,6 +2683,7 @@ export class YouTubeMusicDataSource extends DataSource {
         kind: "liked-songs",
       },
       tracks,
+      complete,
     };
   }
 
@@ -3627,7 +3737,7 @@ export class YouTubeMusicDataSource extends DataSource {
       );
     }
 
-    if (likedSongsResult.tracks.length > 0) {
+    if (likedSongsResult.tracks.length > 0 && likedSongsResult.complete) {
       await this.persistCompletePlaylistSnapshot(
         LIKED_SONGS_PLAYLIST_ID,
         likedSongsResult.tracks,
@@ -4256,15 +4366,23 @@ export class YouTubeMusicDataSource extends DataSource {
     const tracks = await fetchWithCachePolicy<Track[]>({
       cacheKey,
       category,
+      store: this.store,
       isValid: (items) => items.length > 0,
       shouldPersist: (items) => items.length > 0,
       fetchFresh: async () => {
-        const startEpoch = cacheStore.getKeyEpoch(cacheKey, category);
-        const fresh = await this.fetchPlaylistTracksFresh(playlist);
-        if (fresh.length === 0) {
+        const startEpoch = this.store.getKeyEpoch(cacheKey, category);
+        const startAccountEpoch = this.accountEpoch;
+        const freshResult = await this.fetchPlaylistTracksFresh(playlist);
+        if (!freshResult.complete) {
+          throw new Error("Playlist refresh ended before all continuation pages completed.");
+        }
+        if (
+          freshResult.tracks.length === 0
+          && this.accountEpoch === startAccountEpoch
+        ) {
           await this.clearVerifiedEmptyPlaylist(playlist, cacheKey, startEpoch);
         }
-        return fresh;
+        return freshResult.tracks;
       },
       onUpdate: (updatedTracks) => {
         reconcilePlaylistTrackMembership(playlist, updatedTracks);
@@ -4290,9 +4408,10 @@ export class YouTubeMusicDataSource extends DataSource {
     this.pruneExpiredPlaylistPageSessions();
     const cacheKey = this.getPlaylistTrackCacheKey(playlist.id);
     const category = this.getPlaylistCategory(playlist.id);
+    const startAccountEpoch = this.accountEpoch;
 
     if (!pageKey) {
-      const entry = await getCacheEntryWithMeta<Track[]>(cacheKey, {
+      const entry = await this.store.getEntryWithMeta<Track[]>(cacheKey, {
         category,
         allowRetentionExpiredFallback: true,
       });
@@ -4302,27 +4421,34 @@ export class YouTubeMusicDataSource extends DataSource {
         reconcilePlaylistTrackMembership(playlist, cachedTracks);
 
         if (entry.status === "stale") {
-          const policy = getCachePolicy(category, cacheStore.getSyncProfile());
+          const policy = getCachePolicy(category, this.store.getSyncProfile());
           if (policy.backgroundRevalidate && isOnline() && !youtubeRequestGuard.isRateLimited()) {
-            const startEpoch = cacheStore.getKeyEpoch(cacheKey, category);
+            const startEpoch = this.store.getKeyEpoch(cacheKey, category);
             void youtubeRequestGuard
               .runBackgroundRefresh(`swr:${cacheKey}`, async () => {
-                const freshTracks = await this.fetchPlaylistTracksFresh(playlist);
-                if (!cacheStore.isKeyEpochCurrent(cacheKey, startEpoch, category)) {
-                  return freshTracks;
+                const freshResult = await this.fetchPlaylistTracksFresh(playlist);
+                if (
+                  !freshResult.complete
+                  || this.accountEpoch !== startAccountEpoch
+                  || !this.store.isKeyEpochCurrent(cacheKey, startEpoch, category)
+                ) {
+                  return freshResult.tracks;
                 }
-                if (freshTracks.length > 0) {
-                  await this.persistCompletePlaylistSnapshot(playlist, freshTracks, {
+                if (freshResult.tracks.length > 0) {
+                  await this.persistCompletePlaylistSnapshot(playlist, freshResult.tracks, {
                     expectedEpoch: startEpoch,
                     cacheKey,
                   });
                 } else {
                   await this.clearVerifiedEmptyPlaylist(playlist, cacheKey, startEpoch);
                 }
-                if (cacheStore.isKeyEpochCurrent(cacheKey, startEpoch, category)) {
-                  onUpdate?.({ tracks: freshTracks, hasMore: false });
+                if (
+                  this.accountEpoch === startAccountEpoch
+                  && this.store.isKeyEpochCurrent(cacheKey, startEpoch, category)
+                ) {
+                  onUpdate?.({ tracks: freshResult.tracks, hasMore: false });
                 }
-                return freshTracks;
+                return freshResult.tracks;
               })
               .catch((error) => {
                 logInternalWarn("YouTubeMusicDataSource.getPlaylistTrackPage background refresh failed", {
@@ -4338,7 +4464,7 @@ export class YouTubeMusicDataSource extends DataSource {
         }
       }
 
-      const startEpoch = cacheStore.getKeyEpoch(cacheKey, category);
+      const startEpoch = this.store.getKeyEpoch(cacheKey, category);
       try {
         const client = await this.getMusicClient();
         const page = await client.music.getPlaylist(playlist.id) as YouTubeMusicPlaylistPage;
@@ -4349,21 +4475,24 @@ export class YouTubeMusicDataSource extends DataSource {
           logInternalWarn("YouTubeMusicDataSource.getPlaylistTrackPage verifying empty first page", {
             playlistId: playlist.id,
           });
-          tracks = await this.collectPlaylistTracksWithEmptyRetries(
+          const verified = await this.collectPlaylistTracksWithEmptyRetries(
             client,
             playlist.id,
             "paged-first-load",
           );
+          tracks = verified.tracks;
         }
 
         if (!page.has_continuation) {
-          if (tracks.length > 0) {
-            await this.persistCompletePlaylistSnapshot(playlist, tracks, {
-              expectedEpoch: startEpoch,
-              cacheKey,
-            });
-          } else {
-            await this.clearVerifiedEmptyPlaylist(playlist, cacheKey, startEpoch);
+          if (this.accountEpoch === startAccountEpoch) {
+            if (tracks.length > 0) {
+              await this.persistCompletePlaylistSnapshot(playlist, tracks, {
+                expectedEpoch: startEpoch,
+                cacheKey,
+              });
+            } else {
+              await this.clearVerifiedEmptyPlaylist(playlist, cacheKey, startEpoch);
+            }
           }
           logInternalInfo("YouTubeMusicDataSource.getPlaylistTrackPage complete", {
             playlistId: playlist.id,
@@ -4374,21 +4503,20 @@ export class YouTubeMusicDataSource extends DataSource {
         }
 
         // Multi-page playlist: hold the partial slice only in this bounded session until all pages finish.
-        while (this.playlistPageSessions.size >= MAX_PLAYLIST_PAGE_SESSIONS) {
-          const oldestKey = this.playlistPageSessions.keys().next().value;
-          if (!oldestKey) break;
-          this.playlistPageSessions.delete(oldestKey);
+        const sessionKey = buildPlaylistPageKey(playlist.id, 1);
+        if (this.accountEpoch === startAccountEpoch) {
+          this.storePlaylistPageSession(sessionKey, {
+            playlistId: playlist.id,
+            playlistPage: page,
+            seenTrackIds,
+            accumulatedTracks: [...tracks],
+            pageIndex: 1,
+            startEpoch,
+            startAccountEpoch,
+            cacheKey,
+            expiresAt: Date.now() + this.getPlaylistPageSessionTtlMs(),
+          });
         }
-        const sessionKey = this.createPlaylistPageKey(playlist.id);
-        this.playlistPageSessions.set(sessionKey, {
-          playlistId: playlist.id,
-          playlistPage: page,
-          seenTrackIds,
-          accumulatedTracks: [...tracks],
-          startEpoch,
-          cacheKey,
-          expiresAt: Date.now() + PLAYLIST_PAGE_SESSION_TTL_MS,
-        });
 
         logInternalInfo("YouTubeMusicDataSource.getPlaylistTrackPage loaded", {
           playlistId: playlist.id,
@@ -4405,17 +4533,33 @@ export class YouTubeMusicDataSource extends DataSource {
     }
 
     const session = this.playlistPageSessions.get(pageKey);
-    if (!session || session.playlistId !== playlist.id) {
-      logInternalWarn("YouTubeMusicDataSource.getPlaylistTrackPage missing session", {
+    const sessionMatches = Boolean(
+      session
+      && session.playlistId === playlist.id
+      && session.startAccountEpoch === this.accountEpoch
+      && this.store.isKeyEpochCurrent(session.cacheKey, session.startEpoch, category),
+    );
+    if (!session || !sessionMatches) {
+      if (session) this.playlistPageSessions.delete(pageKey);
+      logInternalWarn("YouTubeMusicDataSource.getPlaylistTrackPage recovering missing session", {
         playlistId: playlist.id,
         pageKey,
       });
-      return { tracks: [], hasMore: false };
+      return this.recoverPlaylistPageSession(
+        playlist,
+        parsePlaylistPageIndex(pageKey),
+        cacheKey,
+        category,
+        startAccountEpoch,
+      );
     }
 
     if (!session.playlistPage.has_continuation) {
       this.playlistPageSessions.delete(pageKey);
-      if (session.accumulatedTracks.length > 0) {
+      if (
+        session.accumulatedTracks.length > 0
+        && this.accountEpoch === session.startAccountEpoch
+      ) {
         await this.persistCompletePlaylistSnapshot(playlist, session.accumulatedTracks, {
           expectedEpoch: session.startEpoch,
           cacheKey: session.cacheKey,
@@ -4426,16 +4570,39 @@ export class YouTubeMusicDataSource extends DataSource {
 
     let page = session.playlistPage;
     let tracks: Track[] = [];
+    let continuationsFetched = 0;
     for (let attempts = 0; attempts < 100 && page.has_continuation && tracks.length === 0; attempts += 1) {
+      if (attempts > 0) {
+        await this.waitForPlaylistContinuationPace();
+      }
       try {
         page = await page.getContinuation();
+        continuationsFetched += 1;
       } catch (error) {
+        const failedPageIndex = session.pageIndex + continuationsFetched;
         this.playlistPageSessions.delete(pageKey);
+        if (
+          !(error instanceof YouTubeMusicAuthError)
+          && isOnline()
+          && !youtubeRequestGuard.isRateLimited()
+        ) {
+          logInternalWarn("YouTubeMusicDataSource.getPlaylistTrackPage continuation failed, recovering", {
+            playlistId: playlist.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return this.recoverPlaylistPageSession(
+            playlist,
+            failedPageIndex,
+            cacheKey,
+            category,
+            startAccountEpoch,
+          );
+        }
         logInternalWarn("YouTubeMusicDataSource.getPlaylistTrackPage continuation failed", {
           playlistId: playlist.id,
           error: error instanceof Error ? error.message : String(error),
         });
-        return { tracks: [], hasMore: false };
+        throw error;
       }
       tracks = this.collectParsedPlaylistPageTracks(page, session.seenTrackIds);
     }
@@ -4447,29 +4614,35 @@ export class YouTubeMusicDataSource extends DataSource {
     if (!page.has_continuation) {
       this.playlistPageSessions.delete(pageKey);
       if (session.accumulatedTracks.length > 0) {
-        await this.persistCompletePlaylistSnapshot(playlist, session.accumulatedTracks, {
-          expectedEpoch: session.startEpoch,
-          cacheKey: session.cacheKey,
-        });
+        if (this.accountEpoch === session.startAccountEpoch) {
+          await this.persistCompletePlaylistSnapshot(playlist, session.accumulatedTracks, {
+            expectedEpoch: session.startEpoch,
+            cacheKey: session.cacheKey,
+          });
+        }
       } else {
         const confirmed = await this.collectPlaylistTracksWithEmptyRetries(
           await this.getMusicClient(),
           playlist.id,
           "paged-continuation-empty",
         );
-        if (confirmed.length > 0) {
-          await this.persistCompletePlaylistSnapshot(playlist, confirmed, {
-            expectedEpoch: session.startEpoch,
-            cacheKey: session.cacheKey,
-          });
+        if (confirmed.tracks.length > 0) {
+          if (confirmed.complete && this.accountEpoch === session.startAccountEpoch) {
+            await this.persistCompletePlaylistSnapshot(playlist, confirmed.tracks, {
+              expectedEpoch: session.startEpoch,
+              cacheKey: session.cacheKey,
+            });
+          }
           logInternalInfo("YouTubeMusicDataSource.getPlaylistTrackPage complete", {
             playlistId: playlist.id,
-            trackCount: confirmed.length,
+            trackCount: confirmed.tracks.length,
             hasMore: false,
           });
-          return { tracks: confirmed, hasMore: false };
+          return { tracks: confirmed.tracks, hasMore: false };
         }
-        await this.clearVerifiedEmptyPlaylist(playlist, session.cacheKey, session.startEpoch);
+        if (this.accountEpoch === session.startAccountEpoch) {
+          await this.clearVerifiedEmptyPlaylist(playlist, session.cacheKey, session.startEpoch);
+        }
       }
       logInternalInfo("YouTubeMusicDataSource.getPlaylistTrackPage complete", {
         playlistId: playlist.id,
@@ -4479,17 +4652,116 @@ export class YouTubeMusicDataSource extends DataSource {
       return { tracks, hasMore: false };
     }
 
-    session.playlistPage = page;
-    session.expiresAt = Date.now() + PLAYLIST_PAGE_SESSION_TTL_MS;
+    const nextPageIndex = session.pageIndex + Math.max(1, continuationsFetched);
+    const nextPageKey = buildPlaylistPageKey(playlist.id, nextPageIndex);
+    this.playlistPageSessions.delete(pageKey);
+    if (
+      this.accountEpoch === session.startAccountEpoch
+      && this.store.isKeyEpochCurrent(session.cacheKey, session.startEpoch, category)
+    ) {
+      session.playlistPage = page;
+      session.pageIndex = nextPageIndex;
+      session.expiresAt = Date.now() + this.getPlaylistPageSessionTtlMs();
+      this.storePlaylistPageSession(nextPageKey, session);
+    }
     logInternalInfo("YouTubeMusicDataSource.getPlaylistTrackPage loaded", {
       playlistId: playlist.id,
       trackCount: tracks.length,
       hasMore: true,
     });
-    return { tracks, hasMore: true, nextPageKey: pageKey };
+    return { tracks, hasMore: true, nextPageKey };
   }
 
-  private async fetchPlaylistTracksFresh(playlist: Playlist): Promise<Track[]> {
+  private async recoverPlaylistPageSession(
+    playlist: Playlist,
+    targetPageIndex: number,
+    cacheKey: string,
+    category: "liked-songs" | "playlist",
+    startAccountEpoch: number,
+  ): Promise<TrackPage> {
+    const cached = await this.store.getEntryWithMeta<Track[]>(cacheKey, { category });
+    if (
+      cached.value?.length
+      && (cached.status === "fresh" || cached.status === "stale")
+    ) {
+      reconcilePlaylistTrackMembership(playlist, cached.value);
+      return { tracks: cached.value, hasMore: false };
+    }
+
+    const startEpoch = this.store.getKeyEpoch(cacheKey, category);
+    const client = await this.getMusicClient();
+    let page = await client.music.getPlaylist(playlist.id) as YouTubeMusicPlaylistPage;
+    const seenTrackIds = new Set<string>();
+    const accumulatedTracks = this.collectParsedPlaylistPageTracks(page, seenTrackIds);
+    const sliceTracks: Track[] = [];
+    let currentPageIndex = 0;
+
+    while (
+      page.has_continuation
+      && currentPageIndex < 200
+      && (currentPageIndex < targetPageIndex || sliceTracks.length === 0)
+    ) {
+      await this.waitForPlaylistContinuationPace();
+      page = await page.getContinuation();
+      currentPageIndex += 1;
+      const pageTracks = this.collectParsedPlaylistPageTracks(page, seenTrackIds);
+      if (pageTracks.length > 0) {
+        accumulatedTracks.push(...pageTracks);
+        if (currentPageIndex >= targetPageIndex) {
+          sliceTracks.push(...pageTracks);
+        }
+      }
+    }
+
+    if (!page.has_continuation) {
+      if (this.accountEpoch === startAccountEpoch) {
+        if (accumulatedTracks.length > 0) {
+          await this.persistCompletePlaylistSnapshot(playlist, accumulatedTracks, {
+            expectedEpoch: startEpoch,
+            cacheKey,
+          });
+        } else {
+          const verified = await this.collectPlaylistTracksWithEmptyRetries(
+            client,
+            playlist.id,
+            "paged-recovery-empty",
+          );
+          if (verified.tracks.length > 0) {
+            if (verified.complete) {
+              await this.persistCompletePlaylistSnapshot(playlist, verified.tracks, {
+                expectedEpoch: startEpoch,
+                cacheKey,
+              });
+            }
+            return { tracks: verified.tracks, hasMore: false };
+          }
+          await this.clearVerifiedEmptyPlaylist(playlist, cacheKey, startEpoch);
+        }
+      }
+      return { tracks: sliceTracks, hasMore: false };
+    }
+
+    const nextPageIndex = currentPageIndex + 1;
+    const nextPageKey = buildPlaylistPageKey(playlist.id, nextPageIndex);
+    if (this.accountEpoch === startAccountEpoch) {
+      this.storePlaylistPageSession(nextPageKey, {
+        playlistId: playlist.id,
+        playlistPage: page,
+        seenTrackIds,
+        accumulatedTracks: [...accumulatedTracks],
+        pageIndex: nextPageIndex,
+        startEpoch,
+        startAccountEpoch,
+        cacheKey,
+        expiresAt: Date.now() + this.getPlaylistPageSessionTtlMs(),
+      });
+    }
+    return { tracks: sliceTracks, hasMore: true, nextPageKey };
+  }
+
+  private async fetchPlaylistTracksFresh(
+    playlist: Playlist,
+  ): Promise<{ tracks: Track[]; complete: boolean }> {
     const client = await this.getMusicClient();
     return this.collectPlaylistTracksWithEmptyRetries(client, playlist.id, "fresh-load");
   }

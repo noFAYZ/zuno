@@ -153,6 +153,10 @@ export class CacheStore {
     this.syncRequestGuardLimits();
   }
 
+  isLowMemoryMode(): boolean {
+    return this.lowMemoryMode;
+  }
+
   setLowMemoryMode(enabled: boolean): void {
     this.lowMemoryMode = enabled;
     this.syncMemoBudget();

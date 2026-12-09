@@ -176,5 +176,7 @@ export abstract class DataSource {
   /** Discovery shelves for a track: similar artists, related playlists, more from the album. */
   getRelated?(track: Track): Promise<BrowseShelf[]>;
   getBrowsePage?(target: BrowseTarget): Promise<BrowsePage>;
+  /** Releases transient in-memory continuation sessions when the window is minimized/hidden. */
+  trimMemory?(): void;
   getLyrics?(track: Track, query?: LyricsQuery): Promise<Lyrics | null>;
 }

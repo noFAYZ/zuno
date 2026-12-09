@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { cn } from "@/lib/utils";
 import { AlbumIcon, MusicNoteIcon, PlaylistIcon, UserIcon } from "@/ui/icons";
@@ -7,9 +7,15 @@ import {
   forgetResolvedArtworkUrl,
   getResolvedArtworkUrl,
   hasArtworkFailed,
+  isOwnedBlobAlive,
   rememberResolvedArtworkUrl,
   resolveArtworkThroughProxy,
+  subscribeArtworkTrim,
 } from "../../internal/artworkCache";
+import {
+  isDisplayedBlobBitmapLost,
+  shouldRebuildCandidatesOnRevokedBlob,
+} from "./trackArtworkRecovery";
 import { logInternalDebug } from "../../internal/logging";
 import { tauriFetch } from "../../datasource/youtube/tauriFetch";
 import { LOCAL_ARTWORK_PREFIX, LOCAL_IMAGE_PREFIX } from "../../player/localPlaylists";
@@ -97,14 +103,16 @@ export function TrackArtwork({
   const isLocalImage = Boolean(artworkUrl?.startsWith(LOCAL_IMAGE_PREFIX));
   const isOfflineArtwork = Boolean(offlineArtworkUrl);
   const isLocalArtwork = isEmbeddedArtwork || isLocalImage || isOfflineArtwork;
+  const [cacheResetToken, setCacheResetToken] = useState(0);
   const artworkCandidates = useMemo(() => {
+    void cacheResetToken;
     if (!artworkUrl?.trim()) return [];
     const cached = cacheKey ? getResolvedArtworkUrl(cacheKey) : undefined;
     if (cached) return [cached];
     // preferProxy does not touch this ladder — it stays a live fallback even while the proxy
     // races it below. Only truly local artwork (no URL to walk at all) skips it.
     return isLocalArtwork ? [] : getArtworkUrlCandidates(artworkUrl, sizeBucket);
-  }, [artworkUrl, cacheKey, isLocalArtwork, sizeBucket]);
+  }, [artworkUrl, cacheKey, cacheResetToken, isLocalArtwork, sizeBucket]);
   const [artworkIndex, setArtworkIndex] = useState(0);
   const [retryCount, setRetryCount] = useState(0);
   const [proxiedArtworkUrl, setProxiedArtworkUrl] = useState<string | null>(null);
@@ -123,6 +131,7 @@ export function TrackArtwork({
     () => (cacheKey ? getResolvedArtworkUrl(cacheKey) ?? null : null),
   );
   const retryTimerRef = useRef<number | null>(null);
+  const imageRef = useRef<HTMLImageElement | null>(null);
   const baseArtworkUrl = artworkCandidates[artworkIndex] ?? proxiedArtworkUrl;
   const currentArtworkUrl = baseArtworkUrl
     ? getRetriedArtworkUrl(baseArtworkUrl, retryCount)
@@ -242,6 +251,60 @@ export function TrackArtwork({
     proxiedArtworkUrl,
   ]);
 
+  const recoverRevokedBlob = useCallback(() => {
+    setLoadedArtworkUrl(null);
+    if (cacheKey) forgetResolvedArtworkUrl(cacheKey);
+    if (shouldRebuildCandidatesOnRevokedBlob(artworkCandidates, artworkIndex)) {
+      // Mounted from a cached `blob:` URL that has since been revoked; rebuild the ladder
+      // so the component does not stay pinned to the dead object URL.
+      setCacheResetToken((token) => token + 1);
+      setArtworkIndex(0);
+    }
+    setProxiedArtworkUrl(null);
+  }, [artworkCandidates, artworkIndex, cacheKey]);
+
+  useEffect(() => {
+    if (!currentArtworkUrl?.startsWith("blob:")) return;
+
+    let frameId: number | null = null;
+    const verifyRevokedBlob = () => {
+      if (document.visibilityState === "hidden") return;
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+      frameId = window.requestAnimationFrame(() => {
+        frameId = null;
+        const img = imageRef.current;
+        if (
+          isDisplayedBlobBitmapLost({
+            currentArtworkUrl,
+            isArtworkLoaded,
+            blobAlive: isOwnedBlobAlive(currentArtworkUrl),
+            imgComplete: img?.complete ?? false,
+            imgNaturalWidth: img?.naturalWidth ?? 0,
+          })
+        ) {
+          recoverRevokedBlob();
+        }
+      });
+    };
+
+    const unsubscribeTrim = subscribeArtworkTrim(verifyRevokedBlob);
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") verifyRevokedBlob();
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("focus", verifyRevokedBlob);
+    if (!isOwnedBlobAlive(currentArtworkUrl)) {
+      verifyRevokedBlob();
+    }
+
+    return () => {
+      unsubscribeTrim();
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("focus", verifyRevokedBlob);
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+    };
+  }, [currentArtworkUrl, isArtworkLoaded, recoverRevokedBlob]);
+
   return (
     <span
       className={cn(
@@ -259,6 +322,7 @@ export function TrackArtwork({
       />
       {currentArtworkUrl && (
         <img
+          ref={imageRef}
           /*
            * Sized inline rather than with h-full/w-full utilities: the artwork sits inside
            * aspect-ratio and 3D-transformed (TiltCard) parents where a percentage height can
@@ -310,8 +374,7 @@ export function TrackArtwork({
              * stayed a placeholder until the row remounted.
              */
             if (baseArtworkUrl?.startsWith("blob:")) {
-              if (cacheKey) forgetResolvedArtworkUrl(cacheKey);
-              setProxiedArtworkUrl(null);
+              recoverRevokedBlob();
               return;
             }
             /*

@@ -81,7 +81,10 @@ import {
   removeAppSetting,
   setAppSetting,
 } from "../internal/appSettings";
-import { clearCache } from "../internal/cache";
+import { cacheStore, clearCache, trimCacheMemory } from "../internal/cache";
+import { trimArtworkBlobs } from "../internal/artworkCache";
+import { createMemoryTrimScheduler } from "../internal/memoryTrim";
+import { readCacheSettings } from "./settings/cacheSettings";
 import {
   Onboarding,
   OnboardingCompleteToast,
@@ -102,7 +105,7 @@ import {
   getCurrentWindow,
   primaryMonitor,
 } from "@tauri-apps/api/window";
-import { logInternalWarn } from "../internal/logging";
+import { logInternalInfo, logInternalWarn } from "../internal/logging";
 import { PhysicalPosition } from "@tauri-apps/api/dpi";
 import {
   destroyMiniPlayerWindow,
@@ -1857,6 +1860,55 @@ useEffect(() => {
 
   const cleanup = setup();
   return () => { cleanup.then(fn => fn?.()); };
+}, []);
+
+useEffect(() => {
+  const scheduler = createMemoryTrimScheduler({
+    isEnabled: () => readCacheSettings().trimMemoryOnMinimize,
+    onTrim: (reason) => {
+      logInternalInfo("memory.trim", {
+        reason,
+        lowMemoryMode: cacheStore.isLowMemoryMode(),
+      });
+      trimArtworkBlobs();
+      libraryController.trimMemory();
+      void trimCacheMemory({ aggressive: true });
+    },
+  });
+
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === "hidden") {
+      scheduler.onVisibilityHidden();
+    } else {
+      scheduler.onVisibilityVisible();
+    }
+  };
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+
+  let disposed = false;
+  let unlisteners: Array<() => void> = [];
+  const setup = async () => {
+    const registered = await Promise.all([
+      listen("main-window-minimized", () => scheduler.onMinimized()),
+      listen("main-window-trim-memory", () => scheduler.onMinimized()),
+      listen("main-window-hidden", () => scheduler.onHiddenToTray()),
+      listen("main-window-backgrounded", () => scheduler.onBackgrounded()),
+      listen("window-focused", () => scheduler.onFocused()),
+    ]);
+    if (disposed) {
+      for (const unlisten of registered) unlisten();
+      return;
+    }
+    unlisteners = registered;
+  };
+  void setup();
+
+  return () => {
+    disposed = true;
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+    for (const unlisten of unlisteners) unlisten();
+    scheduler.dispose();
+  };
 }, []);
 useEffect(() => {
   let lastTrackId: string | null = null;

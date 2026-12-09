@@ -1520,6 +1520,7 @@ fn close_or_hide_main_window(app: &tauri::AppHandle) {
             let _ = window.hide();
             set_webview_memory_low(&window, true);
         }
+        let _ = app.emit("main-window-hidden", ());
         cache::trim_and_flush_async(app);
         eprintln!("[internal][tauri][info] main window hidden to tray");
         return;
@@ -4907,6 +4908,7 @@ pub fn run() {
                     let minimized = main.is_minimized().unwrap_or(false);
                     set_webview_memory_low(&main, minimized);
                     if minimized {
+                        let _ = window.app_handle().emit("main-window-trim-memory", ());
                         cache::trim_and_flush_async(window.app_handle());
                     }
                 }

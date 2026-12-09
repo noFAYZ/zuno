@@ -1112,6 +1112,10 @@ export class LibraryController {
     void setAppSetting(DISLIKED_TRACKS_STORAGE_KEY, [...this.dislikedTrackIds]);
   }
 
+  trimMemory(): void {
+    this.dataSource.trimMemory?.();
+  }
+
   private setFailure(message: string, error: unknown) {
     logInternalError("LibraryController operation failed", error);
     const detail = getInvokeErrorMessage(error);

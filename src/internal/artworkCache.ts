@@ -55,6 +55,26 @@ const FAILURE_TTL_MS = 60_000;
 const inFlight = new Map<string, Promise<string | null>>();
 
 let persistTimer: number | null = null;
+let cacheGeneration = 0;
+const trimListeners = new Set<() => void>();
+
+function notifyArtworkTrimListeners(): void {
+  for (const listener of [...trimListeners]) {
+    listener();
+  }
+}
+
+export function subscribeArtworkTrim(listener: () => void): () => void {
+  trimListeners.add(listener);
+  return () => {
+    trimListeners.delete(listener);
+  };
+}
+
+/** True while `url` is still an active owned `blob:` URL (not evicted or trimmed). */
+export function isOwnedBlobAlive(url: string): boolean {
+  return ownedBlobBytes.has(url);
+}
 
 export function getResolvedArtworkUrl(sourceUrl: string): string | undefined {
   const hit = resolved.get(sourceUrl);
@@ -125,11 +145,14 @@ export function setArtworkMaxBlobBytes(bytes: number): void {
 
 /** Evicts and revokes proxied `blob:` URLs on minimize/trim while keeping plain CDN resolutions. */
 export function trimArtworkBlobs(): void {
+  let trimmedAny = false;
   for (const [key, value] of [...resolved.entries()]) {
     if (!ownedBlobBytes.has(value)) continue;
     resolved.delete(key);
     releaseValue(value);
+    trimmedAny = true;
   }
+  if (trimmedAny) notifyArtworkTrimListeners();
 }
 
 /**
@@ -201,8 +224,12 @@ export function resolveArtworkThroughProxy(
   const existing = inFlight.get(sourceUrl);
   if (existing) return existing;
 
+  const startGeneration = cacheGeneration;
   const request = fetchBlob()
     .then((blob) => {
+      if (startGeneration !== cacheGeneration) {
+        return null;
+      }
       const objectUrl = URL.createObjectURL(blob);
       // Handed to the cache, which owns revoking it from here on. The size goes with it: it is
       // the only moment the byte count is known, and the budget cannot be enforced without it.
@@ -292,6 +319,8 @@ function persistNow(): void {
 
 /** Used when clearing app data, so stale blobs do not outlive a cache reset. */
 export function clearArtworkCache(): void {
+  cacheGeneration += 1;
+  const hadOwnedBlobs = ownedBlobBytes.size > 0;
   for (const value of [...resolved.values()]) releaseValue(value);
   resolved.clear();
   failed.clear();
@@ -301,6 +330,7 @@ export function clearArtworkCache(): void {
   } catch {
     // Nothing actionable; the in-memory cache is already cleared.
   }
+  if (hadOwnedBlobs) notifyArtworkTrimListeners();
 }
 
 /** Exposed for the self-check only. */
@@ -312,6 +342,8 @@ export const __artworkCacheForTest = {
     maxBlobBytes = DEFAULT_MAX_BLOB_BYTES;
     failed.clear();
     inFlight.clear();
+    trimListeners.clear();
+    cacheGeneration = 0;
   },
   resolvedSize: () => resolved.size,
   inFlightSize: () => inFlight.size,

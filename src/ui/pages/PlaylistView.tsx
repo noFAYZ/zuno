@@ -320,6 +320,7 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
     setError(null);
     setLoadMoreError(null);
     let showedPage = false;
+    let appliedBackgroundUpdate = false;
     const showPage = (page: { tracks: Track[]; hasMore: boolean; nextPageKey?: string }) => {
       if (!active) return;
       showedPage = true;
@@ -329,10 +330,11 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
       setIsLoading(false);
     };
     void libraryController.getPlaylistTrackPage(playlist, undefined, (page) => {
-      if (page.tracks.length > 0) showPage(page);
+      appliedBackgroundUpdate = true;
+      showPage(page);
     })
       .then((page) => {
-        showPage(page);
+        if (!appliedBackgroundUpdate) showPage(page);
       })
       .catch(() => {
         if (active && !showedPage) setError(loadFailedMessage("Unable to load this playlist."));
@@ -951,7 +953,18 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
               {isLoadingMore ? (
                 <PlaylistLoadingSpinner label="Loading more songs" />
               ) : loadMoreError ? (
-                loadMoreError
+                <div className="flex flex-col items-center gap-3">
+                  <span>{loadMoreError}</span>
+                  {hasMoreTracks && (
+                    <button
+                      type="button"
+                      className="rounded-full bg-card px-4 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => void loadMoreTracks()}
+                    >
+                      Try again
+                    </button>
+                  )}
+                </div>
               ) : hasMoreTracks ? (
                 ""
               ) : (

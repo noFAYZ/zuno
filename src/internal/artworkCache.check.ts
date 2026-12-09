@@ -13,13 +13,16 @@ export {};
 
 import {
   __artworkCacheForTest,
+  clearArtworkCache,
   forgetResolvedArtworkUrl,
   getArtworkMaxBlobBytes,
   getResolvedArtworkUrl,
   hasArtworkFailed,
+  isOwnedBlobAlive,
   rememberResolvedArtworkUrl,
   resolveArtworkThroughProxy,
   setArtworkMaxBlobBytes,
+  subscribeArtworkTrim,
   trimArtworkBlobs,
 } from "./artworkCache";
 
@@ -195,6 +198,46 @@ revoked.length = 0;
   equal(__artworkCacheForTest.blobBytes(), 0, "trimArtworkBlobs releases all owned blob bytes");
   equal(getResolvedArtworkUrl("blob-3"), undefined, "trimmed blobs are removed");
   equal(getResolvedArtworkUrl("plain-keep"), "https://cdn/keep.jpg", "trimArtworkBlobs keeps plain CDN URLs");
+}
+
+// --- trim notifications, live-blob checks, and clear-vs-inflight guard ---------------------
+
+__artworkCacheForTest.reset();
+{
+  let trimEvents = 0;
+  const unsub = subscribeArtworkTrim(() => {
+    trimEvents += 1;
+  });
+
+  rememberResolvedArtworkUrl("live-cover", "blob:live-check", {
+    ownsObjectUrl: true,
+    byteLength: 1024,
+  });
+  equal(isOwnedBlobAlive("blob:live-check"), true, "reports owned blob alive before trim");
+
+  trimArtworkBlobs();
+  equal(isOwnedBlobAlive("blob:live-check"), false, "reports owned blob dead after trim");
+  equal(trimEvents, 1, "notifies trim subscribers when owned blobs are revoked");
+
+  // Second trim with zero blobs should not emit redundant notifications.
+  trimArtworkBlobs();
+  equal(trimEvents, 1, "skips notification when no blobs were revoked");
+  unsub();
+
+  // In-flight proxy fetch started before clearArtworkCache must not resurrect after clear.
+  let releaseFetch = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseFetch = resolve;
+  });
+  const pending = resolveArtworkThroughProxy("cleared-midflight", async () => {
+    await gate;
+    return { size: 512 } as Blob;
+  });
+  clearArtworkCache();
+  releaseFetch();
+  const resolvedAfterClear = await pending;
+  equal(resolvedAfterClear, null, "in-flight proxy fetch discarded when cache is cleared");
+  equal(getResolvedArtworkUrl("cleared-midflight"), undefined, "post-clear cache remains empty");
 }
 
 console.log("artworkCache: ok");
