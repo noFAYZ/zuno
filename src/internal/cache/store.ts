@@ -103,16 +103,20 @@ export class CacheStore {
   private globalEpoch = 1;
   private epochSeq = 1;
   private profile: CacheSyncProfile = "balanced";
+  private lowMemoryMode = false;
+  private memoEnabled = true;
+  private readonly syncRequestGuard: boolean;
   private writable = true;
   private writeError: string | null = null;
 
   constructor(
     backend: CacheBackend = createTauriCacheBackend(),
     now: () => number = () => Date.now(),
-    options: { registerWithGlobalTrim?: boolean } = {},
+    options: { registerWithGlobalTrim?: boolean; syncRequestGuard?: boolean } = {},
   ) {
     this.backend = backend;
     this.now = now;
+    this.syncRequestGuard = options.syncRequestGuard ?? false;
     this.memo = new BoundedMemoryMap<MemoEntry>({
       maxEntries: DEFAULT_MEMO_MAX_ENTRIES,
       maxWeight: DEFAULT_MEMO_MAX_BYTES,
@@ -121,8 +125,22 @@ export class CacheStore {
       lowMemoryMaxWeight: 0,
     });
     if (options.registerWithGlobalTrim !== false) {
-      registerMemoryCache(this.memo);
+      registerMemoryCache({
+        clear: () => this.memo.clear(),
+        deleteByPrefix: (prefix) => this.memo.deleteByPrefix(prefix),
+        setLowMemoryMode: (enabled) => this.setLowMemoryMode(enabled),
+        trim: (aggressive) => this.memo.trim(aggressive),
+      });
     }
+  }
+
+  private syncMemoBudget(): void {
+    this.memo.setLowMemoryMode(this.lowMemoryMode || !this.memoEnabled);
+  }
+
+  private syncRequestGuardLimits(): void {
+    if (!this.syncRequestGuard) return;
+    youtubeRequestGuard.setLowPowerMode(this.lowMemoryMode || this.profile === "eco");
   }
 
   getSyncProfile(): CacheSyncProfile {
@@ -131,6 +149,22 @@ export class CacheStore {
 
   setSyncProfile(profile: CacheSyncProfile): void {
     this.profile = profile;
+    this.syncRequestGuardLimits();
+  }
+
+  setLowMemoryMode(enabled: boolean): void {
+    this.lowMemoryMode = enabled;
+    this.syncMemoBudget();
+    this.syncRequestGuardLimits();
+  }
+
+  isMemoEnabled(): boolean {
+    return this.memoEnabled;
+  }
+
+  setMemoEnabled(enabled: boolean): void {
+    this.memoEnabled = enabled;
+    this.syncMemoBudget();
   }
 
   getStorageStatus(): { writable: boolean; writeError: string | null } {
@@ -515,9 +549,9 @@ export class CacheStore {
   }
 }
 
-export const cacheStore = new CacheStore();
+export const cacheStore = new CacheStore(undefined, undefined, { syncRequestGuard: true });
 
 export function setCacheLowMemoryMode(enabled: boolean): void {
   setRegisteredMemoryCachesLowMemoryMode(enabled);
-  youtubeRequestGuard.setLowPowerMode(enabled);
+  cacheStore.setLowMemoryMode(enabled);
 }

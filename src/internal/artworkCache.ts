@@ -30,7 +30,9 @@ const MAX_ENTRIES = 500;
  * nothing, and blobs, which cost whatever the image weighs. Five hundred thumbnails and five
  * hundred full-size covers are the same number and two orders of magnitude apart in bytes.
  */
-const MAX_BLOB_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_BLOB_BYTES = 16 * 1024 * 1024;
+const MIN_BLOB_BYTES = 1024 * 1024;
+let maxBlobBytes = DEFAULT_MAX_BLOB_BYTES;
 const MAX_PERSISTED_ENTRIES = 300;
 const STORAGE_KEY = "zuno:artwork-resolved-v1";
 
@@ -82,17 +84,52 @@ export function rememberResolvedArtworkUrl(
   // Anything that resolves is, by definition, no longer a failure.
   failed.delete(sourceUrl);
 
-  // Oldest first, so eviction takes the coldest entry under either limit.
-  for (const oldestKey of [...resolved.keys()]) {
-    if (resolved.size <= MAX_ENTRIES && totalBlobBytes <= MAX_BLOB_BYTES) break;
-    // Never evict the entry just inserted; under a tight budget it is the one still needed.
-    if (oldestKey === sourceUrl) continue;
-    const oldestValue = resolved.get(oldestKey);
-    resolved.delete(oldestKey);
-    if (oldestValue !== undefined) releaseValue(oldestValue);
+  evictToBudget(sourceUrl);
+  schedulePersist();
+}
+
+function evictToBudget(protectedKey?: string): void {
+  // Evict coldest owned blobs first to satisfy the byte budget without dropping 0-byte plain URLs.
+  if (totalBlobBytes > maxBlobBytes) {
+    for (const [oldestKey, oldestValue] of [...resolved.entries()]) {
+      if (totalBlobBytes <= maxBlobBytes) break;
+      if (protectedKey !== undefined && oldestKey === protectedKey) continue;
+      if (!ownedBlobBytes.has(oldestValue)) continue;
+      resolved.delete(oldestKey);
+      releaseValue(oldestValue);
+    }
   }
 
-  schedulePersist();
+  // Enforce the entry-count cap across all entries, coldest first.
+  if (resolved.size > MAX_ENTRIES) {
+    for (const oldestKey of [...resolved.keys()]) {
+      if (resolved.size <= MAX_ENTRIES) break;
+      // Never evict the entry just inserted; under a tight budget it is the one still needed.
+      if (protectedKey !== undefined && oldestKey === protectedKey) continue;
+      const oldestValue = resolved.get(oldestKey);
+      resolved.delete(oldestKey);
+      if (oldestValue !== undefined) releaseValue(oldestValue);
+    }
+  }
+}
+
+export function getArtworkMaxBlobBytes(): number {
+  return maxBlobBytes;
+}
+
+export function setArtworkMaxBlobBytes(bytes: number): void {
+  if (!Number.isFinite(bytes)) return;
+  maxBlobBytes = Math.max(MIN_BLOB_BYTES, Math.floor(bytes));
+  evictToBudget();
+}
+
+/** Evicts and revokes proxied `blob:` URLs on minimize/trim while keeping plain CDN resolutions. */
+export function trimArtworkBlobs(): void {
+  for (const [key, value] of [...resolved.entries()]) {
+    if (!ownedBlobBytes.has(value)) continue;
+    resolved.delete(key);
+    releaseValue(value);
+  }
 }
 
 /**
@@ -272,11 +309,14 @@ export const __artworkCacheForTest = {
     resolved.clear();
     ownedBlobBytes.clear();
     totalBlobBytes = 0;
+    maxBlobBytes = DEFAULT_MAX_BLOB_BYTES;
     failed.clear();
     inFlight.clear();
   },
   resolvedSize: () => resolved.size,
   inFlightSize: () => inFlight.size,
   blobBytes: () => totalBlobBytes,
-  maxBlobBytes: MAX_BLOB_BYTES,
+  get maxBlobBytes(): number {
+    return maxBlobBytes;
+  },
 };

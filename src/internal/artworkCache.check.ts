@@ -14,10 +14,13 @@ export {};
 import {
   __artworkCacheForTest,
   forgetResolvedArtworkUrl,
+  getArtworkMaxBlobBytes,
   getResolvedArtworkUrl,
   hasArtworkFailed,
   rememberResolvedArtworkUrl,
   resolveArtworkThroughProxy,
+  setArtworkMaxBlobBytes,
+  trimArtworkBlobs,
 } from "./artworkCache";
 
 function check(condition: boolean, message: string): void {
@@ -170,5 +173,28 @@ equal(__artworkCacheForTest.blobBytes(), 0, "plain URLs weigh nothing");
 __artworkCacheForTest.reset();
 rememberResolvedArtworkUrl("flaky", "https://cdn/flaky.jpg");
 check(!hasArtworkFailed("flaky"), "a source that resolves is no longer marked failed");
+
+// --- configurable blob budget & minimize trim ----------------------------------------------
+
+__artworkCacheForTest.reset();
+revoked.length = 0;
+{
+  const twoMb = 2 * 1024 * 1024;
+  rememberResolvedArtworkUrl("plain-keep", "https://cdn/keep.jpg");
+  rememberResolvedArtworkUrl("blob-1", "blob:trim-1", { ownsObjectUrl: true, byteLength: twoMb });
+  rememberResolvedArtworkUrl("blob-2", "blob:trim-2", { ownsObjectUrl: true, byteLength: twoMb });
+  rememberResolvedArtworkUrl("blob-3", "blob:trim-3", { ownsObjectUrl: true, byteLength: twoMb });
+
+  setArtworkMaxBlobBytes(4 * 1024 * 1024);
+  equal(getArtworkMaxBlobBytes(), 4 * 1024 * 1024, "updates configurable blob budget");
+  check(__artworkCacheForTest.blobBytes() <= 4 * 1024 * 1024, "lowering budget immediately evicts excess blobs");
+  equal(getResolvedArtworkUrl("blob-1"), undefined, "coldest blob evicted when budget drops");
+  equal(getResolvedArtworkUrl("plain-keep"), "https://cdn/keep.jpg", "plain URLs remain intact");
+
+  trimArtworkBlobs();
+  equal(__artworkCacheForTest.blobBytes(), 0, "trimArtworkBlobs releases all owned blob bytes");
+  equal(getResolvedArtworkUrl("blob-3"), undefined, "trimmed blobs are removed");
+  equal(getResolvedArtworkUrl("plain-keep"), "https://cdn/keep.jpg", "trimArtworkBlobs keeps plain CDN URLs");
+}
 
 console.log("artworkCache: ok");

@@ -299,6 +299,31 @@ async function main() {
     null,
     "re-enabling category after unwritable race must not expose invalidated entry",
   );
+
+  // 8. Disabling JS memo stays enforced even when low-memory mode is toggled off.
+  let backendGets = 0;
+  const memoBackend = createMemoryBackend(() => fakeNow);
+  const countingBackend: CacheBackend = {
+    ...memoBackend.backend,
+    async getMeta(key, allowExpired) {
+      backendGets += 1;
+      return memoBackend.backend.getMeta(key, allowExpired);
+    },
+  };
+  const memoStore = new CacheStore(countingBackend, () => fakeNow, { registerWithGlobalTrim: false });
+  const memoKey = "youtube-music:track:v1:memo-toggle";
+  await memoStore.setJson(memoKey, { id: "memo-toggle" });
+  await memoStore.getJson(memoKey);
+  equal(backendGets, 0, "enabled memo serves cached write without backend hit");
+
+  memoStore.setMemoEnabled(false);
+  await memoStore.getJson(memoKey);
+  equal(backendGets, 1, "disabled memo reads from backend");
+
+  memoStore.setLowMemoryMode(true);
+  memoStore.setLowMemoryMode(false);
+  await memoStore.getJson(memoKey);
+  equal(backendGets, 2, "toggling low-memory mode off does not re-enable disabled JS memo");
 }
 
 await main();

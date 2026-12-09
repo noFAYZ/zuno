@@ -63,6 +63,18 @@ export function setCacheMaxBytes(maxBytes: number): Promise<CacheStats> {
   return cacheStore.setMaxBytes(maxBytes);
 }
 
+export function setCacheSyncProfile(profile: Parameters<typeof cacheStore.setSyncProfile>[0]): void {
+  cacheStore.setSyncProfile(profile);
+}
+
+export function setCacheMemoEnabled(enabled: boolean): void {
+  cacheStore.setMemoEnabled(enabled);
+}
+
+export function setSearchBrowseCachingEnabled(enabled: boolean): Promise<CacheStats> {
+  return cacheStore.setSearchBrowseCachingEnabled(enabled);
+}
+
 export function trimCacheMemory(options?: { aggressive?: boolean }): Promise<void> {
   return cacheStore.trimMemory(options);
 }

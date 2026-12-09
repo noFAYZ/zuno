@@ -2356,6 +2356,9 @@ export class YouTubeMusicDataSource extends DataSource {
     await removeCachedKey(cacheKey);
     reconcilePlaylistTrackMembership(playlist, []);
     emitCacheInvalidation({ type: "playlist", playlistId: playlist.id }, "refresh");
+    if (category === "liked-songs") {
+      emitCacheInvalidation({ type: "liked-songs" }, "refresh");
+    }
   }
 
   private getAlbumHeaderArtwork(response: unknown): string | undefined {
@@ -5039,19 +5042,24 @@ export class YouTubeMusicDataSource extends DataSource {
           ? this.uniqueById([track, ...cachedLibrary.likedSongs])
           : cachedLibrary.likedSongs.filter((item) => item.id !== track.id),
       }));
-      const cachedLikedSongs = await getCachedJson<Track[]>(likedSongsCacheKey, { category: "playlist" });
+      const cachedLikedSongs = await getCachedJson<Track[]>(likedSongsCacheKey, { category: "liked-songs" });
       if (cachedLikedSongs) {
         const updatedLiked = liked
           ? this.uniqueById([track, ...cachedLikedSongs])
           : cachedLikedSongs.filter((item) => item.id !== track.id);
-        await this.persistCompletePlaylistSnapshot(
-          LIKED_SONGS_PLAYLIST_ID,
-          updatedLiked,
-          { cacheKey: likedSongsCacheKey },
-        );
+        if (updatedLiked.length > 0) {
+          await this.persistCompletePlaylistSnapshot(
+            LIKED_SONGS_PLAYLIST_ID,
+            updatedLiked,
+            { cacheKey: likedSongsCacheKey },
+          );
+        } else {
+          await removeCachedKey(likedSongsCacheKey);
+        }
       }
       emitCacheInvalidation({ type: "library" }, "mutation");
       emitCacheInvalidation({ type: "playlist", playlistId: LIKED_SONGS_PLAYLIST_ID }, "mutation");
+      emitCacheInvalidation({ type: "liked-songs" }, "mutation");
 
       logInternalInfo("YouTubeMusicDataSource.setTrackRating success", {
         trackId: track.id,
