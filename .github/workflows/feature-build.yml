@@ -101,7 +101,7 @@ jobs:
 
       - name: Run Cache Storage, Index & Security Tests
         working-directory: src-tauri
-        run: cargo test --locked cache:: -- --nocapture
+        run: "cargo test --locked cache:: -- --nocapture"
 
       - name: Clippy (strict)
         if: matrix.strict_clippy
@@ -139,7 +139,7 @@ jobs:
 
       - name: Run Cache Storage, Index & Security Tests
         working-directory: src-tauri
-        run: cargo test --locked cache:: -- --nocapture
+        run: "cargo test --locked cache:: -- --nocapture"
 
       - name: Clippy
         working-directory: src-tauri
@@ -291,7 +291,8 @@ jobs:
       - name: Build Windows feature bundles
         shell: bash
         run: |
-          npx tauri build --ci --config "$RUNNER_TEMP/tauri-branch-override.json" ${{ matrix.platform.build_args }}
+          override_path="${RUNNER_TEMP//\\//}/tauri-branch-override.json"
+          npx tauri build --ci --config "$override_path" ${{ matrix.platform.build_args }}
 
       - name: Collect Windows build artifacts
         shell: bash
