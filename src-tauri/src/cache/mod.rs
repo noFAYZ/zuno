@@ -1610,6 +1610,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
     #[test]
     fn windows_readonly_entry_write_switches_to_ro_without_evicting_existing_entries() {
         let root = temp_root("win-ro-no-evict");

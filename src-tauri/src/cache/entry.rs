@@ -714,6 +714,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
     #[test]
     fn windows_readonly_target_fails_unwritable_without_claiming_disk_full() {
         let dir = temp_dir("win-ro-target");
@@ -738,10 +739,9 @@ mod tests {
             2_000,
             None,
         );
-        let err = match write_entry_atomic_checked(&path, &replacement, "cache entry") {
-            Ok(_) => panic!("overwriting read-only target on Windows must fail"),
-            Err(err) => err,
-        };
+        let err = write_entry_atomic_checked(&path, &replacement)
+            .err()
+            .expect("overwriting read-only target on Windows must fail");
         assert!(err.is_unwritable, "read-only target must report is_unwritable");
         assert!(!err.may_be_disk_full, "read-only error must not claim disk full");
 
