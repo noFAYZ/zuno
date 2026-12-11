@@ -19,7 +19,7 @@ import { TrackRow } from "../components/TrackRow";
 import { useNowPlaying } from "../hooks/useNowPlaying";
 import { isOnline, useOnline } from "../../internal/connectivity";
 import { useOfflineEntries } from "../../player/offlineStore";
-import { useActiveCacheScope } from "../../internal/cache";
+import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
 import {
   canCommitScopedResult,
   makeSuggestionCacheKey,
@@ -138,6 +138,7 @@ export function HomePage({
     () => !suggestionMemoryStore.has(suggestionCacheKey),
   );
   const [isSurpriseSpinning, setIsSurpriseSpinning] = useState(false);
+  const [invalidationToken, setInvalidationToken] = useState(0);
   const loadIdRef = useRef(0);
   /*
    * What is shown as "Recently played": this session's plays first, then YouTube's history.
@@ -165,6 +166,17 @@ export function HomePage({
       || libraryState.status === "loading"
       || libraryState.status === "authorizing"
     );
+
+  useEffect(() => subscribeCacheInvalidation((event) => {
+    if (event.reason === "privacy") return;
+    if (
+      event.scope.type === "all"
+      || event.scope.type === "account"
+      || (event.scope.type === "category" && event.scope.category === "recommendations")
+    ) {
+      setInvalidationToken((token) => token + 1);
+    }
+  }), []);
 
   useEffect(() => {
     // Offline, every recommendation fails; `online` in the deps reloads them on reconnect.
@@ -241,6 +253,7 @@ export function HomePage({
     recentlyPlayed,
     searchController,
     suggestionCacheKey,
+    invalidationToken,
   ]);
 
   const compactRecent = useMemo(

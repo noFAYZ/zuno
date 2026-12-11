@@ -10,7 +10,6 @@ import {
   youtubeRequestGuard,
 } from "../../internal/cache";
 import { isOnline } from "../../internal/connectivity";
-import { clearLegacyPlaylistMembership } from "../../player/playlistMembership";
 
 const CACHE_MIGRATION_SETTING_KEY = "cache-schema-migrated-v2";
 
@@ -62,7 +61,8 @@ let migrationPromise: Promise<void> | null = null;
 /**
  * Runs the one-time legacy cache cleanup (`Migrating -> Cleanup Old Cache -> Use New Ones`):
  * keeps public `lyrics:*`, `translate:*`, and `youtube-music:track:*` entries while removing
- * legacy unscoped account/playlist/search/browse entries and unscoped playlist-membership state.
+ * legacy unscoped account/playlist/search/browse entries inside the isolated `data-cache-v2`
+ * directory (leaving `data-cache-v1` and `ytc-playlist-membership-v1` intact for stable builds).
  */
 export function ensureLegacyCacheMigrated(): Promise<void> {
   if (migrationPromise) return migrationPromise;
@@ -72,7 +72,6 @@ export function ensureLegacyCacheMigrated(): Promise<void> {
       const migrated = await getAppSetting<boolean>(CACHE_MIGRATION_SETTING_KEY);
       if (migrated === true) return;
 
-      clearLegacyPlaylistMembership();
       await Promise.all(
         LEGACY_UNSCOPED_PREFIXES.map((prefix) => invalidateCachePrefix(prefix)),
       );

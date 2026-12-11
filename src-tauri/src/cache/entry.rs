@@ -159,15 +159,15 @@ pub(crate) fn format_unwritable_cache_message(root_dir: &Path, kind: ErrorKind) 
     }
     #[cfg(target_os = "windows")]
     {
-        return format!(
+        format!(
             "Zuno cannot write to cache folder \"{display_path}\". Check folder permissions or allow Zuno in Windows Security (Controlled Folder Access) so cache can be saved across restarts."
-        );
+        )
     }
     #[cfg(target_os = "macos")]
     {
-        return format!(
+        format!(
             "Zuno cannot write to cache folder \"{display_path}\". Check Read & Write permissions in Finder (Get Info -> Sharing & Permissions) so cache can be saved across restarts."
-        );
+        )
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -643,5 +643,111 @@ mod tests {
         assert!(is_storage_exhaustion_io_error(&io::Error::from(
             ErrorKind::StorageFull
         )));
+    }
+
+    #[test]
+    fn os_storage_exhaustion_codes_are_recognized_without_false_positives() {
+        #[cfg(target_os = "windows")]
+        {
+            assert!(is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(39)));
+            assert!(is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(112)));
+            assert!(!is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(5)));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(28)));
+            assert!(is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(69)));
+            assert!(!is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(13)));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assert!(is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(28)));
+            assert!(is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(122)));
+            assert!(!is_storage_exhaustion_io_error(&io::Error::from_raw_os_error(13)));
+        }
+    }
+
+    #[test]
+    fn format_unwritable_cache_message_includes_os_guidance_and_path() {
+        let dir = temp_dir("msg-format");
+        let ro_msg = format_unwritable_cache_message(&dir, ErrorKind::ReadOnlyFilesystem);
+        assert!(ro_msg.contains(&dir.display().to_string()));
+        assert!(ro_msg.contains("read-only drive"));
+
+        let perm_msg = format_unwritable_cache_message(&dir, ErrorKind::PermissionDenied);
+        assert!(perm_msg.contains(&dir.display().to_string()));
+        #[cfg(target_os = "windows")]
+        assert!(perm_msg.contains("Controlled Folder Access"));
+        #[cfg(target_os = "macos")]
+        assert!(perm_msg.contains("Finder"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert!(perm_msg.contains("chown"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_entry_atomic_overwrites_existing_entry_and_ensures_private_paths() {
+        let dir = temp_dir("overwrite-cross-os");
+        let nested = dir.join("entries");
+        ensure_private_dir(&nested).expect("ensure_private_dir succeeds");
+
+        let key = "youtube-music:track:v1:overwrite";
+        let path = entry_path(&nested, key);
+        let entry_v1 = CacheEntry::new(key.to_string(), r#"{"v":1}"#.to_string(), None, 1_000, None);
+        let entry_v2 = CacheEntry::new(key.to_string(), r#"{"v":2}"#.to_string(), None, 2_000, None);
+
+        write_entry_atomic(&path, &entry_v1).expect("initial write succeeds");
+        ensure_private_file(&path).expect("ensure_private_file succeeds on existing file");
+        write_entry_atomic(&path, &entry_v2).expect("overwrite succeeds across OSes");
+
+        let loaded = read_entry(&path).expect("overwritten entry reads back");
+        assert_eq!(loaded, entry_v2);
+        let leftovers = fs::read_dir(&nested)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "no temporary staging files remain after overwrite");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_readonly_target_fails_unwritable_without_claiming_disk_full() {
+        let dir = temp_dir("win-ro-target");
+        let path = entry_path(&dir, "youtube-music:track:v1:win-ro");
+        let initial = CacheEntry::new(
+            "youtube-music:track:v1:win-ro".to_string(),
+            "{}".to_string(),
+            None,
+            1_000,
+            None,
+        );
+        write_entry_atomic(&path, &initial).expect("initial write succeeds");
+
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        let replacement = CacheEntry::new(
+            "youtube-music:track:v1:win-ro".to_string(),
+            r#"{"updated":true}"#.to_string(),
+            None,
+            2_000,
+            None,
+        );
+        let err = match write_entry_atomic_checked(&path, &replacement, "cache entry") {
+            Ok(_) => panic!("overwriting read-only target on Windows must fail"),
+            Err(err) => err,
+        };
+        assert!(err.is_unwritable, "read-only target must report is_unwritable");
+        assert!(!err.may_be_disk_full, "read-only error must not claim disk full");
+
+        let mut reset_perms = fs::metadata(&path).unwrap().permissions();
+        reset_perms.set_readonly(false);
+        let _ = fs::set_permissions(&path, reset_perms);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

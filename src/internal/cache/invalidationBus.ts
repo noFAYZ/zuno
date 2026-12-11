@@ -2,6 +2,11 @@ import type { CacheInvalidationEvent, CacheInvalidationScope } from "./types";
 
 export type CacheInvalidationListener = (event: CacheInvalidationEvent) => void;
 
+/**
+ * Renderer-local invalidation bus synchronizing Zuno's in-renderer multi-tab views
+ * (`App.tsx` tabs, `Sidebar`, and page views in the `"main"` WebView). Secondary WebViews
+ * (`mini-player`, `login-bar`) do not host library/cache views and bridge actions via Tauri IPC.
+ */
 const listeners = new Set<CacheInvalidationListener>();
 
 export function subscribeCacheInvalidation(listener: CacheInvalidationListener): () => void {

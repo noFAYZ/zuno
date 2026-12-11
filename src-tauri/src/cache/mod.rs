@@ -137,7 +137,7 @@ fn cache_error(message: impl Into<String>) -> CommandError {
 fn cache_root(app: &AppHandle) -> Result<PathBuf, CommandError> {
     app.path()
         .app_cache_dir()
-        .map(|path| path.join("data-cache-v1"))
+        .map(|path| path.join("data-cache-v2"))
         .map_err(|error| cache_error(format!("cache directory unavailable: {error}")))
 }
 
@@ -1568,11 +1568,82 @@ mod tests {
         let init_blocked = fs::write(parent.join("probe.tmp"), b"x").is_err();
         if init_blocked {
             let fresh_store = CacheState::default();
-            let err = fresh_store.stats_sync(&parent.join("data-cache-v1"));
+            let err = fresh_store.stats_sync(&parent.join("data-cache-v2"));
             assert!(err.is_err(), "init must fail closed when cache dir cannot be created");
         }
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         let _ = fs::remove_dir_all(&parent);
         let _ = entries_dir;
+    }
+
+    #[test]
+    fn unwritable_root_and_blocked_path_preserve_existing_cache_and_fail_closed() {
+        let root = temp_root("unwritable-cross-os");
+        let store = CacheState::default();
+        store
+            .set_entry_sync(&root, "youtube-music:track:v1:keep".into(), "{}".into(), None, None, 100)
+            .unwrap();
+
+        let _ = store.mark_unwritable(&root, std::io::ErrorKind::PermissionDenied);
+        let res = store
+            .set_entry_sync(&root, "youtube-music:track:v1:skip".into(), "{}".into(), None, None, 200)
+            .unwrap();
+        assert!(!res.changed);
+        assert!(!res.writable);
+        let msg = res.write_error.expect("unwritable state surfaces OS-specific guidance");
+        assert!(msg.contains(&root.display().to_string()));
+        let stats = store.stats_sync(&root).unwrap();
+        assert!(!stats.writable);
+        assert_eq!(stats.entry_count, 1, "read-only fallback must preserve existing entries");
+        let _ = fs::remove_dir_all(&root);
+
+        // A regular file blocking the cache directory path must fail closed on every OS.
+        let parent = temp_root("blocked-file-root");
+        let blocked_root = parent.join("data-cache-v2");
+        fs::write(&blocked_root, b"not-a-directory").unwrap();
+        let fresh_store = CacheState::default();
+        assert!(fresh_store.stats_sync(&blocked_root).is_err());
+        assert!(fresh_store
+            .set_entry_sync(&blocked_root, "youtube-music:track:v1:x".into(), "{}".into(), None, None, 100)
+            .is_err());
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_readonly_entry_write_switches_to_ro_without_evicting_existing_entries() {
+        let root = temp_root("win-ro-no-evict");
+        let store = CacheState::default();
+        let entries_dir = root.join("entries");
+
+        store
+            .set_entry_sync(&root, "youtube-music:track:v1:keep".into(), "{}".into(), None, None, 100)
+            .unwrap();
+        let ro_key = "youtube-music:track:v1:ro-target";
+        store
+            .set_entry_sync(&root, ro_key.into(), "{}".into(), None, None, 110)
+            .unwrap();
+
+        let ro_path = entry_path(&entries_dir, ro_key);
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_path, perms).unwrap();
+
+        let res = store
+            .set_entry_sync(&root, ro_key.into(), r#"{"v":2}"#.into(), None, None, 200)
+            .unwrap();
+        assert!(!res.changed);
+        assert!(!res.writable);
+        let msg = res.write_error.expect("Windows write_error must be populated");
+        assert!(msg.contains("Controlled Folder Access"), "unexpected message: {msg}");
+
+        let stats = store.stats_sync(&root).unwrap();
+        assert!(!stats.writable);
+        assert_eq!(stats.entry_count, 2, "unwritable target must not evict cached entries");
+
+        let mut reset_perms = fs::metadata(&ro_path).unwrap().permissions();
+        reset_perms.set_readonly(false);
+        let _ = fs::set_permissions(&ro_path, reset_perms);
+        let _ = fs::remove_dir_all(&root);
     }
 }

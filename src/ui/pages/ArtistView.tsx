@@ -30,7 +30,7 @@ import { useNowPlaying } from "../hooks/useNowPlaying";
 import { usePlaylistContextMenu } from "../components/PlaylistContextMenu";
 import { useTrackContextMenu } from "../components/TrackContextMenu";
 import { loadFailedMessage } from "../../internal/connectivity";
-import { useActiveCacheScope } from "../../internal/cache";
+import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
 import { artistPageMemoryStore, canCommitScopedResult } from "./viewMemoryCache";
 
 type ReleaseFilter = "all" | "album" | "single" | "ep";
@@ -123,32 +123,61 @@ export function ArtistView({
     useState<ArtistNotificationLevel>("personalized");
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [invalidationToken, setInvalidationToken] = useState(0);
+  const prevArtistTargetRef = useRef<{ artistId: string; scope: string } | null>(null);
+  const pageRef = useRef<ArtistPage | null>(page);
+  pageRef.current = page;
+  const artistId = artist?.id;
 
   useEffect(() => {
-    if (!artist) return;
+    if (!artistId) return;
+    return subscribeCacheInvalidation((event) => {
+      if (
+        event.scope.type === "all"
+        || event.scope.type === "account"
+        || (event.scope.type === "category" && event.scope.category === "artist")
+        || (event.scope.type === "artist" && event.scope.artistId === artistId)
+      ) {
+        setInvalidationToken((token) => token + 1);
+      }
+    });
+  }, [artistId]);
+
+  useEffect(() => {
+    if (!artist || !artistId) return;
     let active = true;
     const requestScope = accountScope;
+    const prevTarget = prevArtistTargetRef.current;
+    const isContextChange = !prevTarget
+      || prevTarget.artistId !== artistId
+      || prevTarget.scope !== accountScope;
+    prevArtistTargetRef.current = { artistId, scope: accountScope };
     // Whatever this artist last resolved to for this scope, if anything — shown immediately while
     // the fetch below refreshes it, rather than dropping back to the artwork-less nav stub.
     const remembered = artistPageMemoryStore.get(artist.id, requestScope);
-    setPage(remembered);
-    setIsLoading(!remembered);
-    setError(null);
-    setFilter("all");
-    setShowAllSongs(false);
+    const hasVisiblePage = Boolean(remembered || (!isContextChange && pageRef.current));
+    if (isContextChange) {
+      setPage(remembered);
+      setIsLoading(!remembered);
+      setError(null);
+      setFilter("all");
+      setShowAllSongs(false);
+    }
     void libraryController.getArtist(artist.id, (updated) => {
       if (!active || !canCommitScopedResult(requestScope)) return;
       setPage(updated);
+      setError(null);
       artistPageMemoryStore.setIfScopeCurrent(artist.id, requestScope, updated);
     })
       .then((result) => {
         if (!active || !canCommitScopedResult(requestScope)) return;
         setPage(result);
+        setError(null);
         artistPageMemoryStore.setIfScopeCurrent(artist.id, requestScope, result);
       })
       .catch(() => {
         // A remembered page is still good to show; only a cold load has nothing to fall back to.
-        if (active && canCommitScopedResult(requestScope) && !remembered) {
+        if (active && canCommitScopedResult(requestScope) && !hasVisiblePage) {
           setError(loadFailedMessage("Unable to load this artist."));
         }
       })
@@ -158,7 +187,7 @@ export function ArtistView({
     return () => {
       active = false;
     };
-  }, [artist, libraryController, accountScope]);
+  }, [artist, artistId, libraryController, accountScope, invalidationToken]);
 
   const releaseTypes = useMemo(
     () => new Set(page?.releases.map((release) => release.releaseType) ?? []),

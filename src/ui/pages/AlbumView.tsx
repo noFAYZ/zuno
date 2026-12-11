@@ -17,6 +17,8 @@ import { formatCollectionMeta, MediaHeader } from "../components/MediaHeader";
 import { useKeyboardShortcuts } from "../settings/keyboardShortcuts";
 import { shouldStartPageSearch } from "./pageSearchKeyboard";
 import { loadFailedMessage } from "../../internal/connectivity";
+import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import { canCommitScopedResult } from "./viewMemoryCache";
 
 /*
  * Collapsed search affordance that widens on hover/focus or while it holds a query —
@@ -64,40 +66,78 @@ export function AlbumView({ album, playerController, libraryController }: AlbumV
     [tracks, offlineState.entries],
   );
 
+  const accountScope = useActiveCacheScope();
+  const [invalidationToken, setInvalidationToken] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [albumSearchQuery, setAlbumSearchQuery] = useState("");
   const albumSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const albumRef = useRef<Album | undefined>(album);
+  const prevAlbumTargetRef = useRef<{ albumId: string; scope: string } | null>(null);
+  const tracksRef = useRef<Track[]>([]);
+
+  albumRef.current = album;
+  tracksRef.current = tracks;
+  const albumId = album?.id;
 
   useEffect(() => {
-    if (!album) return;
+    if (!albumId) return;
+    return subscribeCacheInvalidation((event) => {
+      if (
+        event.scope.type === "all"
+        || event.scope.type === "account"
+        || (event.scope.type === "category" && event.scope.category === "album")
+        || (event.scope.type === "album" && event.scope.albumId === albumId)
+      ) {
+        setInvalidationToken((token) => token + 1);
+      }
+    });
+  }, [albumId]);
+
+  useEffect(() => {
+    const activeAlbum = albumRef.current;
+    if (!activeAlbum || !albumId) return;
+    const prevTarget = prevAlbumTargetRef.current;
+    const isContextChange = !prevTarget
+      || prevTarget.albumId !== albumId
+      || prevTarget.scope !== accountScope;
+    prevAlbumTargetRef.current = { albumId, scope: accountScope };
+    const requestScope = accountScope;
+    const hadVisibleTracks = !isContextChange && tracksRef.current.length > 0;
+
     let active = true;
-    setTracks([]);
-    setAlbumSearchQuery("");
-    setIsLoading(true);
-    setError(null);
+    if (isContextChange) {
+      setTracks([]);
+      setAlbumSearchQuery("");
+      setIsLoading(true);
+      setError(null);
+    }
     let showedTracks = false;
-    void libraryController.getAlbumTracks(album, (updatedTracks) => {
-      if (!active) return;
+    void libraryController.getAlbumTracks(activeAlbum, (updatedTracks) => {
+      if (!active || !canCommitScopedResult(requestScope)) return;
       showedTracks = updatedTracks.length > 0;
       setTracks(updatedTracks);
+      setError(null);
       if (updatedTracks.length > 0) setIsLoading(false);
     })
       .then((items) => {
-        if (!active) return;
+        if (!active || !canCommitScopedResult(requestScope)) return;
         showedTracks = true;
         setTracks(items);
+        setError(null);
       })
       .catch(() => {
-        if (active && !showedTracks) setError(loadFailedMessage("Unable to load this album."));
+        if (active && canCommitScopedResult(requestScope) && !showedTracks && !hadVisibleTracks) {
+          setError(loadFailedMessage("Unable to load this album."));
+        }
       })
       .finally(() => {
-        if (active) setIsLoading(false);
+        if (active && canCommitScopedResult(requestScope)) setIsLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [album, libraryController]);
+  }, [accountScope, albumId, invalidationToken, libraryController]);
 
   const visibleTracks = useMemo(() => {
     const query = albumSearchQuery.trim().toLocaleLowerCase();

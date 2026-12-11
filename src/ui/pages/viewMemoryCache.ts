@@ -12,24 +12,68 @@ export const ARTIST_PAGE_LOW_MEMORY_ENTRIES = 5;
 export const SUGGESTION_MAX_ENTRIES = 20;
 export const SUGGESTION_LOW_MEMORY_ENTRIES = 8;
 
-/** Encodes `scope` and `artistId` unambiguously so scopes with `:` or IDs never collide. */
-export function makeScopedArtistKey(artistId: string, scope = getActiveCacheScope()): string {
-  return `${encodeURIComponent(scope)}::${encodeURIComponent(artistId)}`;
+export const PLAYLIST_RESUME_MAX_ENTRIES = 6;
+export const PLAYLIST_RESUME_LOW_MEMORY_ENTRIES = 2;
+export const PLAYLIST_RESUME_MAX_BYTES = 4 * 1024 * 1024;
+export const PLAYLIST_RESUME_LOW_MEMORY_BYTES = 1 * 1024 * 1024;
+
+export interface PlaylistResumeEntry {
+  tracks: Track[];
+  hasMore: boolean;
+  nextPageKey?: string;
 }
 
-export function parseScopedArtistKey(
+export function estimatePlaylistResumeBytes(entry: PlaylistResumeEntry): number {
+  let bytes = (entry.nextPageKey?.length ?? 0) * 2 + 64;
+  for (const track of entry.tracks) {
+    bytes += 256
+      + track.id.length * 2
+      + track.title.length * 2
+      + track.artist.length * 2
+      + (track.album?.length ?? 0) * 2
+      + (track.artworkUrl?.length ?? 0) * 2
+      + (track.playlistItemId?.length ?? 0) * 2;
+  }
+  return bytes;
+}
+
+export function normalizePlaylistScopeId(playlistId: string): string {
+  return playlistId.replace(/^VL/, "");
+}
+
+/** Encodes `scope` and an entity id unambiguously so scopes with `:` or IDs never collide. */
+function makeScopedEntityKey(id: string, scope = getActiveCacheScope()): string {
+  return `${encodeURIComponent(scope)}::${encodeURIComponent(id)}`;
+}
+
+function parseScopedEntityKey(
   key: string,
-): { scope: string; artistId: string } | null {
+): { scope: string; id: string } | null {
   const separator = key.indexOf("::");
   if (separator <= 0) return null;
   try {
     return {
       scope: decodeURIComponent(key.slice(0, separator)),
-      artistId: decodeURIComponent(key.slice(separator + 2)),
+      id: decodeURIComponent(key.slice(separator + 2)),
     };
   } catch {
     return null;
   }
+}
+
+export function makeScopedArtistKey(artistId: string, scope = getActiveCacheScope()): string {
+  return makeScopedEntityKey(artistId, scope);
+}
+
+export function parseScopedArtistKey(
+  key: string,
+): { scope: string; artistId: string } | null {
+  const parsed = parseScopedEntityKey(key);
+  return parsed ? { scope: parsed.scope, artistId: parsed.id } : null;
+}
+
+export function makeScopedPlaylistKey(playlistId: string, scope = getActiveCacheScope()): string {
+  return makeScopedEntityKey(normalizePlaylistScopeId(playlistId), scope);
 }
 
 export function makeSuggestionCacheKey(
@@ -136,5 +180,80 @@ export function createSuggestionMemoryStore() {
   };
 }
 
+export function createPlaylistResumeMemoryStore() {
+  const map = new BoundedMemoryMap<PlaylistResumeEntry>({
+    maxEntries: PLAYLIST_RESUME_MAX_ENTRIES,
+    maxWeight: PLAYLIST_RESUME_MAX_BYTES,
+    lowMemoryMaxEntries: PLAYLIST_RESUME_LOW_MEMORY_ENTRIES,
+    lowMemoryMaxWeight: PLAYLIST_RESUME_LOW_MEMORY_BYTES,
+    estimateWeight: (entry) => estimatePlaylistResumeBytes(entry),
+  });
+  registerMemoryCache(map);
+
+  const unsubscribe = subscribeCacheInvalidation((event) => {
+    if (event.scope.type === "all" || event.scope.type === "account") {
+      map.clear();
+      return;
+    }
+    if (event.scope.type === "liked-songs") {
+      map.deleteWhere((key) => parseScopedEntityKey(key)?.id === "LM");
+      return;
+    }
+    if (event.scope.type === "playlist") {
+      const targetId = normalizePlaylistScopeId(event.scope.playlistId);
+      map.deleteWhere((key) => parseScopedEntityKey(key)?.id === targetId);
+      return;
+    }
+    if (event.scope.type === "category") {
+      if (event.scope.category === "playlist") {
+        map.deleteWhere((key) => parseScopedEntityKey(key)?.id !== "LM");
+      } else if (event.scope.category === "liked-songs") {
+        map.deleteWhere((key) => parseScopedEntityKey(key)?.id === "LM");
+      }
+    }
+  });
+
+  return {
+    map,
+    get(playlistId: string, scope = getActiveCacheScope()): PlaylistResumeEntry | null {
+      return map.get(makeScopedPlaylistKey(playlistId, scope)) ?? null;
+    },
+    has(playlistId: string, scope = getActiveCacheScope()): boolean {
+      return map.has(makeScopedPlaylistKey(playlistId, scope));
+    },
+    setIfScopeCurrent(
+      playlistId: string,
+      requestScope: string,
+      entry: PlaylistResumeEntry,
+    ): boolean {
+      if (
+        !canCommitScopedResult(requestScope)
+        || !entry.hasMore
+        || !entry.nextPageKey
+        || entry.tracks.length === 0
+      ) {
+        return false;
+      }
+      const key = makeScopedPlaylistKey(playlistId, requestScope);
+      map.set(key, {
+        tracks: entry.tracks,
+        hasMore: entry.hasMore,
+        nextPageKey: entry.nextPageKey,
+      });
+      return map.has(key);
+    },
+    delete(playlistId: string, scope = getActiveCacheScope()): boolean {
+      return map.delete(makeScopedPlaylistKey(playlistId, scope));
+    },
+    clear(): void {
+      map.clear();
+    },
+    dispose(): void {
+      unsubscribe();
+    },
+  };
+}
+
 export const artistPageMemoryStore = createArtistPageMemoryStore();
 export const suggestionMemoryStore = createSuggestionMemoryStore();
+export const playlistResumeMemoryStore = createPlaylistResumeMemoryStore();

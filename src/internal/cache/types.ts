@@ -73,6 +73,11 @@ export interface CacheWriteOptions {
   retentionTtlMs?: number | null;
   /** Epoch captured before an async refresh started; stale writes are dropped when mismatched. */
   expectedEpoch?: number;
+  /**
+   * Allows a serialized confirmed-mutation write (without `expectedEpoch`) to commit while a
+   * sibling mutation on the same key is still in flight; clear/prefix/privacy epochs still fence it.
+   */
+  allowDuringActiveMutation?: boolean;
 }
 
 export interface CacheReadResult<T> {

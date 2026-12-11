@@ -4,7 +4,7 @@
 export {};
 
 import type { Innertube } from "youtubei.js";
-import type { Playlist } from "../types";
+import type { LibrarySnapshot, Playlist, Track } from "../types";
 import {
   type CacheBackend,
   type CacheEntryMeta,
@@ -12,8 +12,16 @@ import {
   CacheStore,
   type CacheWriteResult,
   type CategoryCacheStats,
+  type CacheInvalidationEvent,
+  clearCacheInvalidationListeners,
+  subscribeCacheInvalidation,
 } from "../../internal/cache";
 import { setOnline } from "../../internal/connectivity";
+import {
+  isTrackKnownInPlaylist,
+  rememberTrackInPlaylist,
+} from "../../player/playlistMembership";
+import { setLiveCookie } from "./tauriFetch";
 import {
   YouTubeMusicDataSource,
   artistFromSubtitle,
@@ -76,15 +84,22 @@ check(computeContinuationPaceDelayMs(0.9999) === 300, "continuation pace upper b
 // --- Functional playlist pagination & recovery tests --------------------------------------
 
 const storage = new Map<string, string>();
-(globalThis as Record<string, unknown>).localStorage = {
-  getItem: (key: string) => storage.get(key) ?? null,
-  setItem: (key: string, value: string) => {
-    storage.set(key, value);
+Object.assign(globalThis, {
+  window: {},
+  localStorage: {
+    get length() {
+      return storage.size;
+    },
+    key: (index: number) => [...storage.keys()][index] ?? null,
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      storage.set(key, value);
+    },
+    removeItem: (key: string) => {
+      storage.delete(key);
+    },
   },
-  removeItem: (key: string) => {
-    storage.delete(key);
-  },
-};
+});
 
 function createMemoryBackend(now: () => number): {
   backend: CacheBackend;
@@ -195,16 +210,33 @@ function buildMockPages(
 
 class TestableDataSource extends YouTubeMusicDataSource {
   private readonly getPlaylistImpl: (id: string) => Promise<MockPage>;
+  private readonly actionsExecuteImpl?: (
+    path: string,
+    args?: Record<string, unknown>,
+  ) => Promise<unknown>;
+  private readonly fetchLibraryFreshImpl?: () => Promise<{
+    snapshot: LibrarySnapshot;
+    playlistsComplete?: boolean;
+  }>;
 
   constructor(
     store: CacheStore,
     getPlaylistImpl: (id: string) => Promise<MockPage>,
+    options: {
+      actionsExecute?: (path: string, args?: Record<string, unknown>) => Promise<unknown>;
+      fetchLibraryFresh?: () => Promise<{
+        snapshot: LibrarySnapshot;
+        playlistsComplete?: boolean;
+      }>;
+    } = {},
   ) {
     super({
       store,
       paceContinuation: async () => {},
     });
     this.getPlaylistImpl = getPlaylistImpl;
+    this.actionsExecuteImpl = options.actionsExecute;
+    this.fetchLibraryFreshImpl = options.fetchLibraryFresh;
   }
 
   protected override async ensureAccountContext(): Promise<void> {}
@@ -214,7 +246,45 @@ class TestableDataSource extends YouTubeMusicDataSource {
       music: {
         getPlaylist: this.getPlaylistImpl,
       },
+      actions: {
+        execute: async (path: string, args?: Record<string, unknown>) => {
+          if (this.actionsExecuteImpl) {
+            return this.actionsExecuteImpl(path, args);
+          }
+          return { success: true, status_code: 200, data: {} };
+        },
+      },
     } as unknown as Innertube;
+  }
+
+  protected override async fetchLibraryFresh(
+    expectedAccountEpoch: number,
+    expectedSlotId: string | null,
+  ): Promise<LibrarySnapshot> {
+    if (this.fetchLibraryFreshImpl) {
+      this.assertAccountEpoch(expectedAccountEpoch, expectedSlotId);
+      const { snapshot, playlistsComplete = true } = await this.fetchLibraryFreshImpl();
+      this.assertAccountEpoch(expectedAccountEpoch, expectedSlotId);
+      const targetScope = this.getActiveCacheScope();
+      await this.pruneDeletedPlaylistCaches(snapshot, {
+        expectedAccountEpoch,
+        expectedSlotId,
+        targetScope,
+        playlistsComplete,
+      });
+      return snapshot;
+    }
+    return super.fetchLibraryFresh(expectedAccountEpoch, expectedSlotId);
+  }
+
+  async callLoadLibrarySectionResult(
+    browseId: string,
+    libraryLanding: unknown,
+    filterName: string,
+    itemTypes: string[],
+  ): Promise<{ items: unknown[]; complete: boolean }> {
+    const client = await this.getMusicClient();
+    return this.loadLibrarySectionResult(client, browseId, libraryLanding, filterName, itemTypes);
   }
 
   setAccountState(slotId: string | null, epoch?: number): void {
@@ -233,6 +303,10 @@ class TestableDataSource extends YouTubeMusicDataSource {
 
   getSessionKeys(): string[] {
     return [...this.playlistPageSessions.keys()];
+  }
+
+  getScopePrefix(): string {
+    return `acct:${this.getActiveCacheScope()}:`;
   }
 }
 
@@ -449,3 +523,576 @@ const ids = (tracks: Array<{ id: string }>) => tracks.map((t) => t.id).join(",")
 }
 
 console.log("YouTubeMusicDataSource.playlistPagination: ok");
+
+// --- Liked-songs & playlist cache matrix checks --------------------------------------------
+
+const makeTrack = (id: string, playlistItemId?: string): Track => ({
+  id,
+  source: "youtube",
+  title: `Track ${id}`,
+  artist: "Artist",
+  playlistItemId,
+});
+
+// 5. Empty playlist & 1-track playlist snapshots + verified-empty cleanup.
+{
+  let fakeNow = 5_000_000;
+  const mem = createMemoryBackend(() => fakeNow);
+  const store = new CacheStore(mem.backend, () => fakeNow, { registerWithGlobalTrim: false });
+  const emptyPl: Playlist = { id: "PL_EMPTY", title: "Empty", owner: "Zuno", kind: "playlist" };
+  const singlePl: Playlist = { id: "PL_ONE", title: "One", owner: "Zuno", kind: "playlist" };
+
+  let emptyFactory = buildMockPages([[]]);
+  const ds = new TestableDataSource(
+    store,
+    async (id) => (id === emptyPl.id ? emptyFactory() : buildMockPages([["vid00000101"]])()),
+    {
+      actionsExecute: async () => ({}),
+    },
+  );
+  ds.setAccountState("slotA", 0);
+
+  // Seed a stale snapshot + membership for PL_EMPTY, then advance past retention TTL so
+  // getPlaylistTrackPage fetches live empty state and prunes both disk cache & membership.
+  const staleKey = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:${emptyPl.id}`;
+  await store.setJson(staleKey, [makeTrack("vid00000999")], { category: "playlist" });
+  rememberTrackInPlaylist(makeTrack("vid00000999"), emptyPl);
+  equal(isTrackKnownInPlaylist(makeTrack("vid00000999"), emptyPl), true, "membership seeded");
+
+  const emptyEvents: CacheInvalidationEvent[] = [];
+  const unsubEmpty = subscribeCacheInvalidation((event) => emptyEvents.push(event));
+  fakeNow += 31 * 24 * 60 * 60 * 1000;
+  emptyFactory = buildMockPages([[]]);
+  const emptyRes = await ds.getPlaylistTrackPage(emptyPl);
+  unsubEmpty();
+
+  equal(emptyRes.tracks.length, 0, "empty playlist returns []");
+  equal(emptyRes.hasMore, false, "empty playlist hasMore=false");
+  equal(mem.entries.has(staleKey), false, "verified-empty playlist removes stale disk snapshot");
+  equal(
+    isTrackKnownInPlaylist(makeTrack("vid00000999"), emptyPl),
+    false,
+    "verified-empty playlist clears membership",
+  );
+  equal(
+    emptyEvents.some((e) => e.scope.type === "playlist" && e.scope.playlistId === emptyPl.id),
+    true,
+    "verified-empty playlist emits playlist invalidation",
+  );
+
+  // 1-track playlist persists complete v7 snapshot.
+  const oneRes = await ds.getPlaylistTrackPage(singlePl);
+  equal(oneRes.tracks.length, 1, "1-track playlist returns 1 track");
+  equal(oneRes.hasMore, false, "1-track playlist completes on page 0");
+  const singleKey = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:${singlePl.id}`;
+  const persistedSingle = await store.getJson<Track[]>(singleKey, { category: "playlist" });
+  equal(persistedSingle?.length, 1, "1-track playlist persisted to disk");
+}
+
+// 6. Duplicate-safe playlistItemId removal (including removing last track) & deletePlaylist.
+{
+  const fakeNow = 6_000_000;
+  const mem = createMemoryBackend(() => fakeNow);
+  const store = new CacheStore(mem.backend, () => fakeNow, { registerWithGlobalTrim: false });
+  const pl: Playlist = {
+    id: "PL_EDIT",
+    title: "Editable",
+    owner: "Zuno",
+    kind: "playlist",
+    isEditable: true,
+    isSaved: true,
+  };
+  const executedCalls: Array<{ path: string; args?: Record<string, unknown> }> = [];
+  const ds = new TestableDataSource(
+    store,
+    async () => buildMockPages([[]])(),
+    {
+      actionsExecute: async (path, args) => {
+        executedCalls.push({ path, args });
+        return { success: true, status_code: 200 };
+      },
+    },
+  );
+  setLiveCookie("cookie-matrix");
+  ds.setAccountState("slotA", 0);
+
+  const trackKey = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:${pl.id}`;
+  const descKey = `${ds.getScopePrefix()}youtube-music:playlist-description:v1:${pl.id}`;
+  const libKey = `${ds.getScopePrefix()}youtube-music:library:v11`;
+
+  const row1 = makeTrack("vid_dup_1", "SET_ITEM_1");
+  const row2 = makeTrack("vid_dup_1", "SET_ITEM_2");
+  await store.setJson(trackKey, [row1, row2], { category: "playlist" });
+  await store.setJson(descKey, { description: "My notes" }, { category: "playlist" });
+  await store.setJson<LibrarySnapshot>(
+    libKey,
+    {
+      account: { name: "User A" },
+      albums: [],
+      artists: [],
+      playlists: [pl],
+      likedSongsPlaylist: { id: "LM", title: "Liked Songs", owner: "YouTube Music", kind: "liked-songs" },
+      likedSongs: [],
+      librarySongs: [],
+      recentlyPlayed: [],
+    },
+    { category: "library" },
+  );
+
+  // Remove only row1 by playlistItemId, preserving row2.
+  await ds.removeTrackFromPlaylist(row1, pl);
+  const afterFirstRemove = await store.getJson<Track[]>(trackKey, { category: "playlist" });
+  equal(afterFirstRemove?.length, 1, "removes only targeted playlistItemId");
+  equal(afterFirstRemove?.[0].playlistItemId, "SET_ITEM_2", "retains sibling duplicate row");
+
+  // Remove final track -> removes cache key cleanly (never persists []).
+  await ds.removeTrackFromPlaylist(row2, pl);
+  equal(mem.entries.has(trackKey), false, "removing last track deletes playlist cache key");
+
+  // Re-seed and test deletePlaylist clearing tracks, description, library, membership, and emitting "clear".
+  await store.setJson(trackKey, [row1], { category: "playlist" });
+  rememberTrackInPlaylist(row1, pl);
+  const deleteEvents: CacheInvalidationEvent[] = [];
+  const unsubDelete = subscribeCacheInvalidation((e) => deleteEvents.push(e));
+  await ds.deletePlaylist(pl);
+  unsubDelete();
+
+  equal(mem.entries.has(trackKey), false, "deletePlaylist removes tracks key");
+  equal(mem.entries.has(descKey), false, "deletePlaylist removes description key");
+  equal(isTrackKnownInPlaylist(row1, pl), false, "deletePlaylist clears membership");
+  const libAfterDelete = await store.getJson<LibrarySnapshot>(libKey, { category: "library" });
+  equal(libAfterDelete?.playlists.length, 0, "deletePlaylist removes playlist from cached library");
+  equal(
+    deleteEvents.some(
+      (e) => e.scope.type === "playlist" && e.scope.playlistId === pl.id && e.reason === "clear",
+    ),
+    true,
+    "deletePlaylist emits playlist clear invalidation",
+  );
+}
+
+// 7. Liked Songs (LM) concurrent like/unlike across multiple subscribed listeners + last-track removal.
+{
+  const fakeNow = 7_000_000;
+  const mem = createMemoryBackend(() => fakeNow);
+  const store = new CacheStore(mem.backend, () => fakeNow, { registerWithGlobalTrim: false });
+  const ds = new TestableDataSource(
+    store,
+    async () => buildMockPages([[]])(),
+    {
+      actionsExecute: async (path) => {
+        if (path === "/next") {
+          return {
+            success: true,
+            status_code: 200,
+            data: {
+              likeEndpoint: {
+                status: "LIKE",
+                target: { videoId: "vid_like_1" },
+                likeParams: "lp",
+                dislikeParams: "dp",
+                removeLikeParams: "rp",
+              },
+              endpoints: [
+                {
+                  likeEndpoint: {
+                    status: "INDIFFERENT",
+                    target: { videoId: "vid_like_1" },
+                    removeLikeParams: "rp",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return { success: true, status_code: 200 };
+      },
+    },
+  );
+  setLiveCookie("cookie-liked");
+  ds.setAccountState("slotA", 0);
+
+  const libKey = `${ds.getScopePrefix()}youtube-music:library:v11`;
+  const lmKey = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:LM`;
+  const t1 = makeTrack("vid_like_1");
+  const t2 = makeTrack("vid_like_2");
+
+  await store.setJson(lmKey, [t1], { category: "liked-songs" });
+  await store.setJson<LibrarySnapshot>(
+    libKey,
+    {
+      account: { name: "User A" },
+      albums: [],
+      artists: [],
+      playlists: [],
+      likedSongsPlaylist: { id: "LM", title: "Liked Songs", owner: "YouTube Music", kind: "liked-songs" },
+      likedSongs: [t1],
+      librarySongs: [],
+      recentlyPlayed: [],
+    },
+    { category: "library" },
+  );
+
+  const tabAListener: CacheInvalidationEvent[] = [];
+  const tabBListener: CacheInvalidationEvent[] = [];
+  const unsubTabA = subscribeCacheInvalidation((e) => tabAListener.push(e));
+  const unsubTabB = subscribeCacheInvalidation((e) => tabBListener.push(e));
+
+  // Concurrent like (t2) and unlike (t1) while multiple tab listeners are subscribed.
+  await Promise.all([
+    ds.setTrackRating(t2, "like"),
+    ds.setTrackRating(t1, "none"),
+  ]);
+
+  let lmSnapshot = await store.getJson<Track[]>(lmKey, { category: "liked-songs" });
+  equal(lmSnapshot?.map((t) => t.id).join(","), "vid_like_2", "concurrent like+unlike leaves only t2 in LM");
+
+  // Unliking the LAST liked track removes the LM cache key completely.
+  await ds.setTrackRating(t2, "none");
+  unsubTabA();
+  unsubTabB();
+
+  lmSnapshot = await store.getJson<Track[]>(lmKey, { category: "liked-songs" });
+  equal(lmSnapshot, null, "unliking last liked song removes LM cache key");
+  const libAfterUnlikeAll = await store.getJson<LibrarySnapshot>(libKey, { category: "library" });
+  equal(libAfterUnlikeAll?.likedSongs.length, 0, "cached library likedSongs becomes empty");
+  equal(
+    tabAListener.filter((e) => e.scope.type === "liked-songs").length,
+    3,
+    "tab A receives all 3 liked-songs invalidations",
+  );
+  equal(
+    tabBListener.filter((e) => e.scope.type === "liked-songs").length,
+    3,
+    "tab B receives all 3 liked-songs invalidations",
+  );
+}
+
+// 8. Zero-API-call deleted-playlist cache pruning on getLibrary + account-switch isolation.
+{
+  const fakeNow = 8_000_000;
+  const mem = createMemoryBackend(() => fakeNow);
+  const store = new CacheStore(mem.backend, () => fakeNow, { registerWithGlobalTrim: false });
+  const keepPl: Playlist = { id: "PL_KEEP", title: "Keep", owner: "Zuno", kind: "playlist", isSaved: true };
+  const gonePl: Playlist = { id: "VLPL_GONE", title: "Gone", owner: "Zuno", kind: "playlist", isSaved: true };
+  let playlistEndpointCalls = 0;
+
+  const freshSnapshot: LibrarySnapshot = {
+    account: { name: "User A" },
+    albums: [],
+    artists: [],
+    playlists: [keepPl],
+    likedSongsPlaylist: { id: "LM", title: "Liked Songs", owner: "YouTube Music", kind: "liked-songs" },
+    likedSongs: [makeTrack("vid_liked_keep")],
+    librarySongs: [],
+    recentlyPlayed: [],
+  };
+
+  const ds = new TestableDataSource(
+    store,
+    async () => {
+      playlistEndpointCalls += 1;
+      return buildMockPages([[]])();
+    },
+    {
+      fetchLibraryFresh: async () => ({ snapshot: freshSnapshot, playlistsComplete: true }),
+    },
+  );
+  ds.setAccountState("slotA", 0);
+
+  const libKeyA = `${ds.getScopePrefix()}youtube-music:library:v11`;
+  const keepTrackKey = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:${keepPl.id}`;
+  const goneTrackKey = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:PL_GONE`;
+  const goneDescKey = `${ds.getScopePrefix()}youtube-music:playlist-description:v1:${gonePl.id}`;
+  const lmKeyA = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:LM`;
+
+  // Seed previous expired library containing both PL_KEEP and VLPL_GONE, plus tracks/descriptions/membership.
+  await store.setJson<LibrarySnapshot>(
+    libKeyA,
+    { ...freshSnapshot, playlists: [keepPl, gonePl] },
+    { category: "library" },
+  );
+  mem.entries.set(libKeyA, {
+    ...mem.entries.get(libKeyA)!,
+    updatedAtMs: fakeNow - 31 * 24 * 60 * 60 * 1000,
+    ttlMs: 30 * 24 * 60 * 60 * 1000,
+  });
+  await store.setJson(keepTrackKey, [makeTrack("vid_keep_1")], { category: "playlist" });
+  await store.setJson(goneTrackKey, [makeTrack("vid_gone_1")], { category: "playlist" });
+  await store.setJson(goneDescKey, { description: "Gone desc" }, { category: "playlist" });
+  await store.setJson(lmKeyA, [makeTrack("vid_liked_keep")], { category: "liked-songs" });
+  rememberTrackInPlaylist(makeTrack("vid_gone_1"), gonePl);
+
+  const pruneEvents: CacheInvalidationEvent[] = [];
+  const unsubPrune = subscribeCacheInvalidation((e) => pruneEvents.push(e));
+  await ds.getLibrary(undefined, undefined, { forceRefresh: true });
+  unsubPrune();
+
+  equal(playlistEndpointCalls, 0, "deleted-playlist pruning on getLibrary makes 0 playlist API calls");
+  equal(mem.entries.has(goneTrackKey), false, "prunes deleted playlist tracks cache");
+  equal(mem.entries.has(goneDescKey), false, "prunes deleted playlist description cache");
+  equal(mem.entries.has(keepTrackKey), true, "keeps surviving playlist tracks cache");
+  equal(mem.entries.has(lmKeyA), true, "never prunes LM Liked Songs cache");
+  equal(isTrackKnownInPlaylist(makeTrack("vid_gone_1"), gonePl), false, "clears deleted playlist membership");
+  equal(
+    pruneEvents.some(
+      (e) => e.scope.type === "playlist" && e.scope.playlistId === gonePl.id && e.reason === "clear",
+    ),
+    true,
+    "emits playlist clear invalidation for remotely deleted playlist",
+  );
+
+  // Switch to account B and verify account A caches & membership remain isolated.
+  ds.setAccountState("slotB", 1);
+  equal(
+    await store.getJson<Track[]>(keepTrackKey, { category: "playlist" }) !== null,
+    true,
+    "account A cache stays intact on disk",
+  );
+  equal(
+    await store.getJson<Track[]>(
+      `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:${keepPl.id}`,
+      { category: "playlist" },
+    ),
+    null,
+    "account B sees empty cache for same playlist ID",
+  );
+}
+
+// 9. Account-switch race fence during pruneDeletedPlaylistCaches protects new account's cache & membership.
+{
+  const fakeNow = 9_000_000;
+  const mem = createMemoryBackend(() => fakeNow);
+  let releaseDelayedGet!: () => void;
+  let delayNextGet = false;
+  const racingBackend: CacheBackend = {
+    ...mem.backend,
+    async getMeta(key, allowExpired) {
+      if (delayNextGet) {
+        delayNextGet = false;
+        await new Promise<void>((resolve) => {
+          releaseDelayedGet = resolve;
+        });
+      }
+      return mem.backend.getMeta(key, allowExpired);
+    },
+  };
+  const store = new CacheStore(racingBackend, () => fakeNow, { registerWithGlobalTrim: false });
+  const keepPl: Playlist = { id: "PL_KEEP", title: "Keep", owner: "Zuno", kind: "playlist", isSaved: true };
+  const sharedIdPl: Playlist = { id: "PL_SHARED_ID", title: "Shared", owner: "Zuno", kind: "playlist", isSaved: true };
+
+  const snapshotA: LibrarySnapshot = {
+    account: { name: "User A" },
+    albums: [],
+    artists: [],
+    playlists: [keepPl],
+    likedSongsPlaylist: { id: "LM", title: "Liked Songs", owner: "YouTube Music", kind: "liked-songs" },
+    likedSongs: [makeTrack("vid_a")],
+    librarySongs: [],
+    recentlyPlayed: [],
+  };
+
+  const ds = new TestableDataSource(
+    store,
+    async () => buildMockPages([[]])(),
+    {
+      fetchLibraryFresh: async () => ({ snapshot: snapshotA, playlistsComplete: true }),
+    },
+  );
+
+  // Seed account B with PL_SHARED_ID cache and membership first.
+  ds.setAccountState("slotB", 1);
+  const trackKeyB = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:${sharedIdPl.id}`;
+  await store.setJson(trackKeyB, [makeTrack("vid_b_keep")], { category: "playlist" });
+  rememberTrackInPlaylist(makeTrack("vid_b_keep"), sharedIdPl);
+
+  // Switch to account A where previous library had PL_SHARED_ID (now deleted on A).
+  ds.setAccountState("slotA", 2);
+  const libKeyA = `${ds.getScopePrefix()}youtube-music:library:v11`;
+  await store.setJson<LibrarySnapshot>(
+    libKeyA,
+    { ...snapshotA, playlists: [keepPl, sharedIdPl] },
+    { category: "library" },
+  );
+
+  // Pause inside pruneDeletedPlaylistCaches's `store.getEntryWithMeta` await, then switch to slotB.
+  delayNextGet = true;
+  const syncPromise = ds.getLibrary(undefined, undefined, { forceRefresh: true });
+  // Wait a microtask turn so getLibrary reaches the delayed getMeta await inside pruneDeletedPlaylistCaches.
+  await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 10));
+  ds.setAccountState("slotB", 3);
+  releaseDelayedGet();
+
+  let abortedOnAccountSwitch = false;
+  try {
+    await syncPromise;
+  } catch {
+    abortedOnAccountSwitch = true;
+  }
+  equal(abortedOnAccountSwitch, true, "getLibrary aborts pruning when account switches mid-await");
+  equal(
+    mem.entries.has(trackKeyB),
+    true,
+    "account B's playlist cache survives mid-prune account switch",
+  );
+  equal(
+    isTrackKnownInPlaylist(makeTrack("vid_b_keep"), sharedIdPl),
+    true,
+    "account B's membership survives mid-prune account switch",
+  );
+}
+
+// 10. Incomplete playlist section responses never trigger deleted-playlist cache pruning.
+{
+  const fakeNow = 10_000_000;
+  const mem = createMemoryBackend(() => fakeNow);
+  const store = new CacheStore(mem.backend, () => fakeNow, { registerWithGlobalTrim: false });
+  const keepPl: Playlist = { id: "PL_KEEP", title: "Keep", owner: "Zuno", kind: "playlist", isSaved: true };
+  const missingPl: Playlist = { id: "PL_MISSING", title: "Missing", owner: "Zuno", kind: "playlist", isSaved: true };
+
+  // 10a. Verify loadLibrarySectionResult completeness provenance across failure/fallback cases.
+  let browseMode: "partial-continuation" | "dedicated-error-fallback" | "empty-fallback-mismatch" | "complete" =
+    "partial-continuation";
+  const sectionDs = new TestableDataSource(
+    store,
+    async () => buildMockPages([[]])(),
+    {
+      actionsExecute: async (_path, args) => {
+        if (browseMode === "partial-continuation") {
+          if (args?.continuation) {
+            throw new Error("continuation 503");
+          }
+          return {
+            items: [{ item_type: "playlist", title: "Keep", id: "PL_KEEP" }],
+            continuation: "CONT_PAGE_2",
+            contents: [{}],
+          };
+        }
+        if (browseMode === "dedicated-error-fallback") {
+          throw new Error("browse failed");
+        }
+        if (browseMode === "empty-fallback-mismatch") {
+          return { items: [] };
+        }
+        return {
+          items: [{ item_type: "playlist", title: "Keep", id: "PL_KEEP" }],
+        };
+      },
+    },
+  );
+
+  const partialResult = await sectionDs.callLoadLibrarySectionResult(
+    "FEmusic_liked_playlists",
+    {},
+    "Playlists",
+    ["playlist"],
+  );
+  equal(partialResult.complete, false, "continuation failure marks playlist listing incomplete");
+  equal(partialResult.items.length, 1, "keeps partial items already fetched");
+
+  browseMode = "dedicated-error-fallback";
+  const fallbackLanding = {
+    contents_memo: {
+      getType: () => [
+        {
+          chips: [
+            {
+              text: "Playlists",
+              endpoint: {
+                call: async () => ({
+                  items: [{ item_type: "playlist", title: "Keep", id: "PL_KEEP" }],
+                }),
+              },
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const fallbackResult = await sectionDs.callLoadLibrarySectionResult(
+    "FEmusic_liked_playlists",
+    fallbackLanding,
+    "Playlists",
+    ["playlist"],
+  );
+  equal(fallbackResult.complete, false, "dedicated browse error fallback marks listing incomplete");
+
+  browseMode = "empty-fallback-mismatch";
+  const mismatchResult = await sectionDs.callLoadLibrarySectionResult(
+    "FEmusic_liked_playlists",
+    fallbackLanding,
+    "Playlists",
+    ["playlist"],
+  );
+  equal(mismatchResult.complete, false, "empty dedicated + non-empty fallback marks listing incomplete");
+
+  browseMode = "complete";
+  const completeResult = await sectionDs.callLoadLibrarySectionResult(
+    "FEmusic_liked_playlists",
+    {},
+    "Playlists",
+    ["playlist"],
+  );
+  equal(completeResult.complete, true, "clean dedicated browse marks listing complete");
+
+  // 10b. getLibrary with playlistsComplete=false must preserve PL_MISSING cache & membership.
+  let nextPlaylistsComplete = false;
+  const incompleteSnapshot: LibrarySnapshot = {
+    account: { name: "User A" },
+    albums: [],
+    artists: [],
+    playlists: [keepPl],
+    likedSongsPlaylist: { id: "LM", title: "Liked Songs", owner: "YouTube Music", kind: "liked-songs" },
+    likedSongs: [makeTrack("vid_liked_1")],
+    librarySongs: [],
+    recentlyPlayed: [],
+  };
+  const libDs = new TestableDataSource(
+    store,
+    async () => buildMockPages([[]])(),
+    {
+      fetchLibraryFresh: async () => ({
+        snapshot: incompleteSnapshot,
+        playlistsComplete: nextPlaylistsComplete,
+      }),
+    },
+  );
+  libDs.setAccountState("slotA", 0);
+
+  const libKey = `${libDs.getScopePrefix()}youtube-music:library:v11`;
+  const missingTrackKey = `${libDs.getScopePrefix()}youtube-music:playlist-tracks:v7:${missingPl.id}`;
+  await store.setJson<LibrarySnapshot>(
+    libKey,
+    { ...incompleteSnapshot, playlists: [keepPl, missingPl] },
+    { category: "library" },
+  );
+  await store.setJson(missingTrackKey, [makeTrack("vid_missing_1")], { category: "playlist" });
+  rememberTrackInPlaylist(makeTrack("vid_missing_1"), missingPl);
+
+  await libDs.getLibrary(undefined, undefined, { forceRefresh: true });
+  equal(mem.entries.has(missingTrackKey), true, "incomplete playlist listing does NOT prune cache");
+  equal(
+    isTrackKnownInPlaylist(makeTrack("vid_missing_1"), missingPl),
+    true,
+    "incomplete playlist listing does NOT clear membership",
+  );
+
+  // Once a subsequent sync confirms playlistsComplete=true, PL_MISSING is pruned.
+  await store.setJson<LibrarySnapshot>(
+    libKey,
+    { ...incompleteSnapshot, playlists: [keepPl, missingPl] },
+    { category: "library" },
+  );
+  nextPlaylistsComplete = true;
+  await libDs.getLibrary(undefined, undefined, { forceRefresh: true });
+  equal(mem.entries.has(missingTrackKey), false, "complete playlist listing prunes confirmed deletion");
+  equal(
+    isTrackKnownInPlaylist(makeTrack("vid_missing_1"), missingPl),
+    false,
+    "complete playlist listing clears membership for confirmed deletion",
+  );
+}
+
+clearCacheInvalidationListeners();
+setLiveCookie(null);
+console.log("YouTubeMusicDataSource.cacheMatrix: ok");

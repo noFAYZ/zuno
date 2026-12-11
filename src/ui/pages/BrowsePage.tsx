@@ -21,6 +21,8 @@ import { TrackRow } from "../components/TrackRow";
 import { useTrackContextMenu } from "../components/TrackContextMenu";
 import { useNowPlaying } from "../hooks/useNowPlaying";
 import { loadFailedMessage } from "../../internal/connectivity";
+import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import { canCommitScopedResult } from "./viewMemoryCache";
 
 /**
  * "downloads" is not a YouTube feed — it reads from the offline store on this machine. It
@@ -97,34 +99,50 @@ export function BrowsePage({
       .map((id) => offline.pending[id])
       .filter((track): track is NonNullable<typeof track> => Boolean(track));
   }, [offline.downloadingId, offline.pending, offline.queued]);
+  const accountScope = useActiveCacheScope();
+  const [invalidationToken, setInvalidationToken] = useState(0);
   const [page, setPage] = useState<BrowsePageData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
   const { currentTrackId, isPlaying } = useNowPlaying();
   const { openTrackMenu, openPlaylistPicker } = useTrackContextMenu();
 
+  useEffect(() => subscribeCacheInvalidation((event) => {
+    if (event.reason === "privacy") return;
+    if (
+      event.scope.type === "all"
+      || event.scope.type === "account"
+      || (event.scope.type === "category" && event.scope.category === "browse")
+    ) {
+      setInvalidationToken((token) => token + 1);
+    }
+  }), []);
+
   useEffect(() => {
     // Downloads never hits the network, so the feed fetch is skipped entirely.
     if (isDownloads) return;
 
     let cancelled = false;
+    const requestScope = accountScope;
     setPage(null);
     setError(null);
 
     libraryController
       .getBrowsePage(target)
       .then((loaded) => {
-        if (!cancelled) setPage(loaded);
+        if (!cancelled && canCommitScopedResult(requestScope)) setPage(loaded);
       })
       .catch((cause: unknown) => {
         logInternalError("BrowsePage.load failed", cause, { surface });
-        if (!cancelled) setError(loadFailedMessage("Could not load this feed."));
+        if (!cancelled && canCommitScopedResult(requestScope)) {
+          setError(loadFailedMessage("Could not load this feed."));
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [isDownloads, libraryController, surface, target]);
+  }, [accountScope, invalidationToken, isDownloads, libraryController, surface, target]);
 
   const playShelfTrack = (shelfTracks: Track[], track: Track) => {
     void playerController.playTrackById(track.id, shelfTracks);

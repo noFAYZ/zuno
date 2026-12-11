@@ -147,6 +147,7 @@ const YOUTUBE_LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?servic
 /// that shared profile twice per sign-in cycle, which wiped the main window's localStorage:
 /// the downloads manifest, local playlists, play history, tabs, shortcuts, the lot. Worse, a
 /// lost manifest made the next launch delete every downloaded file as an orphan.
+#[cfg(any(not(target_os = "macos"), test))]
 const YOUTUBE_LOGIN_DATA_DIR: &str = "youtube-login-webview";
 /// The same partition across launches, so the login window is not a fresh profile every time.
 #[cfg(target_os = "macos")]
@@ -156,6 +157,7 @@ const YOUTUBE_LOGIN_DATA_STORE_ID: [u8; 16] = [
 #[cfg(target_os = "macos")]
 const MACOS_LOGIN_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+#[cfg(not(target_os = "macos"))]
 const YOUTUBE_COOKIE_CHUNK_SIZE: usize = 900;
 /// Bytes: `YOUTUBE_COOKIE_CHUNK_SIZE * YOUTUBE_COOKIE_MAX_CHUNKS` ~= 57.6 KB.
 ///
@@ -1633,6 +1635,7 @@ fn delete_youtube_cookie_chunk_set(set: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn save_youtube_music_cookie_entries(cookie: &str) -> Result<(), CommandError> {
     let chunks = cookie
         .as_bytes()
@@ -2006,7 +2009,7 @@ fn read_stored_youtube_music_cookie(app: &tauri::AppHandle) -> Result<Option<Str
             delete_youtube_music_cookie_entries()?;
             return Ok(Some(cookie));
         }
-        return Ok(None);
+        Ok(None)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2262,6 +2265,7 @@ fn cookie_domain_matches(host: &str, cookie_domain: Option<&str>) -> bool {
 /// The legacy slot keeps the exact original, unsuffixed name — see `LEGACY_ACCOUNT_SLOT_ID`.
 /// Every other slot gets a directory nothing else uses, so two stored accounts can never share
 /// (and therefore never cross-contaminate) a browser cookie jar.
+#[cfg(any(not(target_os = "macos"), test))]
 fn login_partition_directory_name(slot_id: &str) -> String {
     if slot_id == LEGACY_ACCOUNT_SLOT_ID {
         YOUTUBE_LOGIN_DATA_DIR.to_string()

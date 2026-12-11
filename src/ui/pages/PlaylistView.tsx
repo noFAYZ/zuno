@@ -24,7 +24,13 @@ import { useNowPlaying } from "../hooks/useNowPlaying";
 import { useKeyboardShortcuts } from "../settings/keyboardShortcuts";
 import { shouldStartPageSearch } from "./pageSearchKeyboard";
 import { collectTrackPages } from "./collectTrackPages";
-import { loadFailedMessage } from "../../internal/connectivity";
+import { isOnline, loadFailedMessage } from "../../internal/connectivity";
+import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import {
+  canCommitScopedResult,
+  normalizePlaylistScopeId,
+  playlistResumeMemoryStore,
+} from "./viewMemoryCache";
 import {
   setPlaylistSort,
   setPlaylistSortDirection,
@@ -93,6 +99,11 @@ function getUniqueNewTracks(current: Track[], next: Track[]): Track[] {
     existingIds.add(track.id);
     return true;
   });
+}
+
+function isPlaylistUnavailableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /not found|does not exist|unavailable|no longer available|404|deleted/i.test(message);
 }
 
 function PlaylistLoadingSpinner({ label }: { label: string }) {
@@ -246,9 +257,11 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
     isLoading: isPlayerLoading,
     playbackOrderMode,
   } = useNowPlaying();
+  const accountScope = useActiveCacheScope();
   const [tracks, setTracks] = useState<Track[]>([]);
   /** Bumped when a folder is added, so the scan re-runs in place. */
   const [localFolderToken, setLocalFolderToken] = useState(0);
+  const [invalidationToken, setInvalidationToken] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [hasMoreTracks, setHasMoreTracks] = useState(false);
@@ -262,7 +275,13 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
   const [dropTargetIndex, setDropTargetIndex] = useState<{ localPath: string; insertAfter: boolean } | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const playlistSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const playlistRef = useRef<Playlist | undefined>(playlist);
   const playlistIdRef = useRef<string | undefined>(undefined);
+  const prevLoadTargetRef = useRef<{
+    playlistId: string;
+    scope: string;
+    localFolderToken: number;
+  } | null>(null);
   const isLoadingMoreRef = useRef(false);
   const isCollectingAllRef = useRef(false);
   const tracksRef = useRef<Track[]>([]);
@@ -275,6 +294,7 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
   const dropTargetRef = useRef<{ localPath: string; insertAfter: boolean } | null>(null);
   const suppressClickRef = useRef(false);
 
+  playlistRef.current = playlist;
   playlistIdRef.current = playlist?.id;
   isLoadingMoreRef.current = isLoadingMore;
   tracksRef.current = tracks;
@@ -308,44 +328,120 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         || (playlist.isEditable !== false && !isLikedSongsId(playlist.id, playlist.kind))),
   );
 
+  const playlistId = playlist?.id;
+  const playlistKind = playlist?.kind;
+  const isLikedPlaylist = playlist ? isLikedSongsId(playlist.id, playlist.kind) : false;
+
   useEffect(() => {
-    if (!playlist) return;
+    if (!playlistId || isLocalPlaylistView) return;
+    const normalizedId = normalizePlaylistScopeId(playlistId);
+    const playlistCategory = isLikedPlaylist ? "liked-songs" : "playlist";
+
+    return subscribeCacheInvalidation((event) => {
+      if (
+        event.scope.type === "all"
+        || event.scope.type === "account"
+        || (event.scope.type === "category" && event.scope.category === playlistCategory)
+        || (event.scope.type === "liked-songs" && isLikedPlaylist)
+        || (event.scope.type === "playlist"
+          && normalizePlaylistScopeId(event.scope.playlistId) === normalizedId)
+      ) {
+        setInvalidationToken((token) => token + 1);
+      }
+    });
+  }, [isLikedPlaylist, isLocalPlaylistView, playlistId]);
+
+  useEffect(() => {
+    const activePlaylist = playlistRef.current;
+    if (!activePlaylist || !playlistId) return;
+
+    const prevTarget = prevLoadTargetRef.current;
+    const isContextChange = !prevTarget
+      || prevTarget.playlistId !== playlistId
+      || prevTarget.scope !== accountScope
+      || prevTarget.localFolderToken !== localFolderToken;
+    prevLoadTargetRef.current = { playlistId, scope: accountScope, localFolderToken };
+
+    const requestScope = accountScope;
+    const isLocal = isLocalPlaylist(activePlaylist);
+
+    if (isContextChange) {
+      setPlaylistSearchQuery("");
+      setIsLoadingMore(false);
+      setLoadMoreError(null);
+      setError(null);
+
+      if (!isLocal) {
+        const resumed = playlistResumeMemoryStore.get(activePlaylist.id, requestScope);
+        if (resumed && resumed.hasMore && resumed.tracks.length > 0) {
+          setTracks(resumed.tracks);
+          setHasMoreTracks(resumed.hasMore);
+          setNextPageKey(resumed.nextPageKey);
+          setIsLoading(false);
+          return;
+        }
+      }
+
+      setTracks([]);
+      setIsLoading(true);
+      setHasMoreTracks(false);
+      setNextPageKey(undefined);
+    }
+
     let active = true;
-    setPlaylistSearchQuery("");
-    setTracks([]);
-    setIsLoading(true);
-    setIsLoadingMore(false);
-    setHasMoreTracks(false);
-    setNextPageKey(undefined);
-    setError(null);
-    setLoadMoreError(null);
+    const hadVisibleTracks = !isContextChange && tracksRef.current.length > 0;
     let showedPage = false;
     let appliedBackgroundUpdate = false;
     const showPage = (page: { tracks: Track[]; hasMore: boolean; nextPageKey?: string }) => {
-      if (!active) return;
+      if (!active || !canCommitScopedResult(requestScope)) return;
       showedPage = true;
       setTracks(page.tracks);
       setHasMoreTracks(page.hasMore);
       setNextPageKey(page.nextPageKey);
+      setError(null);
+      setLoadMoreError(null);
       setIsLoading(false);
+      if (!isLocal) {
+        if (page.hasMore && page.nextPageKey && page.tracks.length > 0) {
+          playlistResumeMemoryStore.setIfScopeCurrent(activePlaylist.id, requestScope, page);
+        } else {
+          playlistResumeMemoryStore.delete(activePlaylist.id, requestScope);
+        }
+      }
     };
-    void libraryController.getPlaylistTrackPage(playlist, undefined, (page) => {
+    void libraryController.getPlaylistTrackPage(activePlaylist, undefined, (page) => {
       appliedBackgroundUpdate = true;
       showPage(page);
     })
       .then((page) => {
         if (!appliedBackgroundUpdate) showPage(page);
       })
-      .catch(() => {
-        if (active && !showedPage) setError(loadFailedMessage("Unable to load this playlist."));
+      .catch((loadError: unknown) => {
+        if (!active || !canCommitScopedResult(requestScope)) return;
+        const removedFromLibrary = Boolean(
+          activePlaylist.isSaved
+          && !isLikedSongsId(activePlaylist.id, activePlaylist.kind)
+          && libraryController.getState().library
+          && !libraryController.isPlaylistSaved(activePlaylist.id),
+        );
+        if (isOnline() && (isPlaylistUnavailableError(loadError) || removedFromLibrary)) {
+          setTracks([]);
+          setHasMoreTracks(false);
+          setNextPageKey(undefined);
+          setError("Playlist no longer available");
+          return;
+        }
+        if (!showedPage && !hadVisibleTracks) {
+          setError(loadFailedMessage("Unable to load this playlist."));
+        }
       })
       .finally(() => {
-        if (active) setIsLoading(false);
+        if (active && canCommitScopedResult(requestScope)) setIsLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [playlist, libraryController, localFolderToken]);
+  }, [accountScope, invalidationToken, libraryController, localFolderToken, playlistId, playlistKind]);
 
   /*
    * Assigning folders lives on the page as well as in Settings.
@@ -379,21 +475,39 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
     if (!playlist || !hasMoreTracks || !nextPageKey || isLoading) return;
     if (isLoadingMoreRef.current || isCollectingAllRef.current) return;
     const loadingPlaylistId = playlist.id;
+    const requestScope = accountScope;
+    const isLocal = isLocalPlaylist(playlist);
     isLoadingMoreRef.current = true;
     setIsLoadingMore(true);
     setLoadMoreError(null);
 
     try {
       const page = await libraryController.getPlaylistTrackPage(playlist, nextPageKey);
-      if (playlistIdRef.current !== loadingPlaylistId) return;
+      if (playlistIdRef.current !== loadingPlaylistId || !canCommitScopedResult(requestScope)) {
+        return;
+      }
       const uniqueNewTracks = getUniqueNewTracks(tracksRef.current, page.tracks);
+      const nextTracks = uniqueNewTracks.length > 0
+        ? [...tracksRef.current, ...uniqueNewTracks]
+        : tracksRef.current;
       if (uniqueNewTracks.length > 0) {
-        setTracks((current) => [...current, ...uniqueNewTracks]);
+        setTracks(nextTracks);
       }
       setHasMoreTracks(page.hasMore);
       setNextPageKey(page.nextPageKey);
+      if (!isLocal) {
+        if (page.hasMore && page.nextPageKey && nextTracks.length > 0) {
+          playlistResumeMemoryStore.setIfScopeCurrent(loadingPlaylistId, requestScope, {
+            tracks: nextTracks,
+            hasMore: true,
+            nextPageKey: page.nextPageKey,
+          });
+        } else if (!page.hasMore) {
+          playlistResumeMemoryStore.delete(loadingPlaylistId, requestScope);
+        }
+      }
     } catch {
-      if (playlistIdRef.current === loadingPlaylistId) {
+      if (playlistIdRef.current === loadingPlaylistId && canCommitScopedResult(requestScope)) {
         setLoadMoreError(loadFailedMessage("Could not load more songs."));
       }
     } finally {
@@ -402,7 +516,7 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         setIsLoadingMore(false);
       }
     }
-  }, [hasMoreTracks, isLoading, libraryController, nextPageKey, playlist]);
+  }, [accountScope, hasMoreTracks, isLoading, libraryController, nextPageKey, playlist]);
 
   /**
    * Pulls every remaining page, and returns the complete list.
@@ -419,6 +533,8 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
     if (!playlist || !hasMoreTracks || !nextPageKey) return tracksRef.current;
 
     const loadingPlaylistId = playlist.id;
+    const requestScope = accountScope;
+    const isLocal = isLocalPlaylist(playlist);
     // Held for the whole sweep so the scroll sentinel does not fetch the same pages alongside it.
     isCollectingAllRef.current = true;
     setIsCollectingAll(true);
@@ -431,7 +547,8 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         nextPageKey,
         maxPages: MAX_COLLECT_PAGES,
         fetchPage: (pageKey) => libraryController.getPlaylistTrackPage(playlist, pageKey),
-        isStale: () => playlistIdRef.current !== loadingPlaylistId,
+        isStale: () =>
+          playlistIdRef.current !== loadingPlaylistId || !canCommitScopedResult(requestScope),
         // Written through on every page so the list fills in as it loads, and the work already
         // done survives if the sweep is abandoned partway.
         onPage: (collected, more, pageKey) => {
@@ -439,10 +556,21 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
           setTracks(collected);
           setHasMoreTracks(more);
           setNextPageKey(pageKey);
+          if (!isLocal) {
+            if (more && pageKey && collected.length > 0) {
+              playlistResumeMemoryStore.setIfScopeCurrent(loadingPlaylistId, requestScope, {
+                tracks: collected,
+                hasMore: true,
+                nextPageKey: pageKey,
+              });
+            } else if (!more) {
+              playlistResumeMemoryStore.delete(loadingPlaylistId, requestScope);
+            }
+          }
         },
       });
     } catch {
-      if (playlistIdRef.current === loadingPlaylistId) {
+      if (playlistIdRef.current === loadingPlaylistId && canCommitScopedResult(requestScope)) {
         setLoadMoreError(loadFailedMessage("Could not load the rest of this playlist."));
       }
       return tracksRef.current;
@@ -452,7 +580,7 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         setIsCollectingAll(false);
       }
     }
-  }, [hasMoreTracks, libraryController, nextPageKey, playlist]);
+  }, [accountScope, hasMoreTracks, libraryController, nextPageKey, playlist]);
 
   useEffect(() => {
     if (!hasMoreTracks) return;

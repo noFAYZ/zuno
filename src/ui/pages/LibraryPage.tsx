@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -32,6 +33,7 @@ import { usePlaylistContextMenu } from "../components/PlaylistContextMenu";
 import { useNowPlaying } from "../hooks/useNowPlaying";
 import { useTrackSelection } from "../hooks/useTrackSelection";
 import { isLikedSongsId, likedSongsCover } from "../likedSongsArtwork";
+import { subscribeCacheInvalidation } from "../../internal/cache";
 import { useHiddenPlaylistIds } from "../settings/hiddenPlaylists";
 import { setLibrarySort, useLibrarySort, type LibrarySort } from "../settings/sortPreferences";
 
@@ -271,8 +273,25 @@ export function LibraryPage({
   );
 
   const selection = useTrackSelection(songs);
+  const selectionClearRef = useRef(selection.clear);
+  selectionClearRef.current = selection.clear;
   const tabsId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => subscribeCacheInvalidation((event) => {
+    if (event.scope.type === "account") {
+      setQuery("");
+      selectionClearRef.current();
+      return;
+    }
+    if (
+      event.scope.type === "all"
+      || event.scope.type === "library"
+      || event.scope.type === "liked-songs"
+    ) {
+      selectionClearRef.current();
+    }
+  }), []);
 
   const selectTab = useCallback((next: LibraryTab) => {
     setTab(next);

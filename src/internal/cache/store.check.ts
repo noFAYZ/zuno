@@ -324,6 +324,27 @@ async function main() {
   memoStore.setLowMemoryMode(false);
   await memoStore.getJson(memoKey);
   equal(backendGets, 2, "toggling low-memory mode off does not re-enable disabled JS memo");
+
+  // 9. Concurrent confirmed mutations commit with allowDuringActiveMutation while SWR stays fenced.
+  const concKey = "acct:a:youtube-music:playlist-tracks:v7:LM";
+  const swrEpoch = store.getKeyEpoch(concKey, "liked-songs");
+  const endMut1 = store.beginKeyMutation(concKey);
+  const endMut2 = store.beginKeyMutation(concKey);
+  endMut1();
+  const swrBlocked = await store.setJson(concKey, [{ id: "stale-swr" }], {
+    category: "liked-songs",
+    expectedEpoch: swrEpoch,
+  });
+  equal(swrBlocked, false, "SWR refresh stays blocked while sibling mutation is active");
+  const mut1Committed = await store.setJson(concKey, [{ id: "mut1" }], {
+    category: "liked-songs",
+    allowDuringActiveMutation: true,
+  });
+  equal(mut1Committed, true, "confirmed mutation commits while sibling mutation is still active");
+  endMut2();
+  const afterClear = store.clearCategory("liked-songs");
+  await afterClear;
+  equal(await store.getJson(concKey, { category: "liked-songs" }), null, "clearCategory removes entry");
 }
 
 await main();

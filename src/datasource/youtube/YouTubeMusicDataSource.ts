@@ -20,7 +20,6 @@ import {
   getCachedJson,
   invalidateCachePrefix,
   registerMemoryCache,
-  removeCachedKey,
   setActiveCacheScope,
   setCachedJson,
   youtubeRequestGuard,
@@ -493,6 +492,7 @@ export class YouTubeMusicDataSource extends DataSource {
   private libraryRefreshPromise: Promise<LibrarySnapshot> | null = null;
   protected readonly playlistPageSessions = new Map<string, PlaylistPageSession>();
   private readonly artistSubscriptionOverrides = new Map<string, { subscribed: boolean; expiresAt: number }>();
+  private readonly cacheMutationQueue = createSerialQueue();
   private readonly store: CacheStore;
   private readonly paceContinuationOverride?: () => Promise<void>;
 
@@ -845,16 +845,16 @@ export class YouTubeMusicDataSource extends DataSource {
     });
   }
 
-  private getActiveCacheScope(): string {
+  protected getActiveCacheScope(): string {
     return buildAccountScope(this.activeSlotId, this.getActiveChannelKey());
   }
 
-  private scopedKey(unnamespacedKey: string): string {
-    return scopedCacheKey(this.getActiveCacheScope(), unnamespacedKey);
+  private scopedKey(unnamespacedKey: string, scope = this.getActiveCacheScope()): string {
+    return scopedCacheKey(scope, unnamespacedKey);
   }
 
-  private getLibraryCacheKey(): string {
-    return this.scopedKey(LIBRARY_CACHE_KEY_BASE);
+  private getLibraryCacheKey(scope?: string): string {
+    return this.scopedKey(LIBRARY_CACHE_KEY_BASE, scope);
   }
 
   private persistResolvedChannelHint(): void {
@@ -884,7 +884,7 @@ export class YouTubeMusicDataSource extends DataSource {
     return scope;
   }
 
-  private assertAccountEpoch(expectedEpoch: number, expectedSlotId: string | null): void {
+  protected assertAccountEpoch(expectedEpoch: number, expectedSlotId: string | null): void {
     if (this.accountEpoch !== expectedEpoch || this.activeSlotId !== expectedSlotId) {
       throw new Error("Account changed while syncing library.");
     }
@@ -2129,10 +2129,28 @@ export class YouTubeMusicDataSource extends DataSource {
     label: string,
     maxPages = 200,
   ): Promise<MusicItem[]> {
+    const result = await this.collectAllMusicItemsResult(
+      client,
+      initialResponse,
+      acceptedTypes,
+      label,
+      maxPages,
+    );
+    return result.items;
+  }
+
+  private async collectAllMusicItemsResult(
+    client: Innertube,
+    initialResponse: unknown,
+    acceptedTypes: Set<string>,
+    label: string,
+    maxPages = 200,
+  ): Promise<{ items: MusicItem[]; complete: boolean }> {
     const items: MusicItem[] = [];
     const seenContinuations = new Set<string>();
     let response = initialResponse;
     let pageCount = 0;
+    let complete = true;
 
     while (pageCount < maxPages) {
       items.push(...this.collectMusicItems(response, acceptedTypes));
@@ -2141,6 +2159,7 @@ export class YouTubeMusicDataSource extends DataSource {
       const continuation = this.getMusicContinuation(client, response);
       if (!continuation) break;
       if (seenContinuations.has(continuation.key)) {
+        complete = false;
         logInternalWarn("YouTubeMusicDataSource.collectAllMusicItems repeated continuation", {
           label,
           pageCount,
@@ -2153,6 +2172,7 @@ export class YouTubeMusicDataSource extends DataSource {
       try {
         response = await continuation.load();
       } catch (error) {
+        complete = false;
         logInternalWarn("YouTubeMusicDataSource.collectAllMusicItems continuation failed", {
           label,
           pageCount,
@@ -2162,13 +2182,17 @@ export class YouTubeMusicDataSource extends DataSource {
       }
     }
 
+    if (pageCount >= maxPages && Boolean(this.getMusicContinuation(client, response))) {
+      complete = false;
+    }
+
     logInternalInfo("YouTubeMusicDataSource.collectAllMusicItems complete", {
       label,
       pageCount,
       itemCount: items.length,
-      truncated: pageCount >= maxPages,
+      truncated: !complete,
     });
-    return items;
+    return { items, complete };
   }
 
   private async collectAllTracks(client: Innertube, initialResponse: unknown): Promise<Track[]> {
@@ -2411,12 +2435,15 @@ export class YouTubeMusicDataSource extends DataSource {
     return tracks;
   }
 
-  private getPlaylistTrackCacheKey(playlistId: string): string {
-    return this.scopedKey(`youtube-music:playlist-tracks:${PLAYLIST_TRACK_CACHE_VERSION}:${playlistId}`);
+  private getPlaylistTrackCacheKey(playlistId: string, scope?: string): string {
+    return this.scopedKey(
+      `youtube-music:playlist-tracks:${PLAYLIST_TRACK_CACHE_VERSION}:${playlistId}`,
+      scope,
+    );
   }
 
-  private getPlaylistDescriptionCacheKey(playlistId: string): string {
-    return this.scopedKey(`youtube-music:playlist-description:v1:${playlistId}`);
+  private getPlaylistDescriptionCacheKey(playlistId: string, scope?: string): string {
+    return this.scopedKey(`youtube-music:playlist-description:v1:${playlistId}`, scope);
   }
 
   private getPlaylistCategory(playlistId: string): "liked-songs" | "playlist" {
@@ -2428,7 +2455,7 @@ export class YouTubeMusicDataSource extends DataSource {
   private async persistCompletePlaylistSnapshot(
     playlist: Playlist | string,
     tracks: Track[],
-    options: { expectedEpoch?: number; cacheKey?: string } = {},
+    options: { expectedEpoch?: number; cacheKey?: string; allowDuringActiveMutation?: boolean } = {},
   ): Promise<boolean> {
     const playlistId = typeof playlist === "string" ? playlist : playlist.id;
     const cacheKey = options.cacheKey ?? this.getPlaylistTrackCacheKey(playlistId);
@@ -2443,6 +2470,7 @@ export class YouTubeMusicDataSource extends DataSource {
     const changed = await this.store.setJson(cacheKey, deduped, {
       category,
       expectedEpoch: options.expectedEpoch,
+      allowDuringActiveMutation: options.allowDuringActiveMutation,
     });
     if (typeof playlist !== "string") {
       reconcilePlaylistTrackMembership(playlist, deduped);
@@ -2549,7 +2577,7 @@ export class YouTubeMusicDataSource extends DataSource {
      * can be hundreds of playlists. Ownership never changes, so anything already classified in
      * the cached snapshot is reused and only new playlists are probed.
      */
-    const cachedLibrary = await getCachedJson<LibrarySnapshot>(
+    const cachedLibrary = await this.store.getJson<LibrarySnapshot>(
       this.getLibraryCacheKey(),
       { category: "library" },
     );
@@ -2624,7 +2652,7 @@ export class YouTubeMusicDataSource extends DataSource {
 
     // Photos resolved by an earlier sync, so the budget below always goes to artists nobody
     // has looked up yet rather than re-spending itself on the same first sixty.
-    const cachedLibrary = await getCachedJson<LibrarySnapshot>(
+    const cachedLibrary = await this.store.getJson<LibrarySnapshot>(
       this.getLibraryCacheKey(),
       { category: "library" },
     );
@@ -2702,11 +2730,40 @@ export class YouTubeMusicDataSource extends DataSource {
     filterName: string,
     itemTypes: string[],
   ): Promise<MusicItem[]> {
+    const result = await this.loadLibrarySectionResult(
+      client,
+      browseId,
+      libraryLanding,
+      filterName,
+      itemTypes,
+    );
+    return result.items;
+  }
+
+  /**
+   * Loads a library section and preserves completeness provenance: `complete` is true only
+   * when the dedicated `browseId` succeeds and walks all continuation pages cleanly (or when
+   * it succeeds empty and the landing-filter fallback also finds nothing).
+   */
+  protected async loadLibrarySectionResult(
+    client: Innertube,
+    browseId: string,
+    libraryLanding: unknown,
+    filterName: string,
+    itemTypes: string[],
+  ): Promise<{ items: MusicItem[]; complete: boolean }> {
     const acceptedTypes = new Set(itemTypes);
+    let dedicatedComplete = false;
     try {
       const response = await this.executeMusicBrowse(client, { browseId });
-      const items = await this.collectAllMusicItems(client, response, acceptedTypes, browseId);
-      if (items.length > 0) return items;
+      const dedicated = await this.collectAllMusicItemsResult(
+        client,
+        response,
+        acceptedTypes,
+        browseId,
+      );
+      if (dedicated.items.length > 0) return dedicated;
+      dedicatedComplete = dedicated.complete;
       logInternalWarn("YouTubeMusicDataSource.loadLibrarySection empty, falling back to filter", {
         browseId,
         filterName,
@@ -2720,7 +2777,18 @@ export class YouTubeMusicDataSource extends DataSource {
     }
 
     const filtered = await this.applyLibraryFilter(client, libraryLanding, filterName);
-    return this.collectAllMusicItems(client, filtered, acceptedTypes, filterName);
+    const fallback = await this.collectAllMusicItemsResult(
+      client,
+      filtered,
+      acceptedTypes,
+      filterName,
+    );
+    return {
+      items: fallback.items,
+      // A non-empty fallback means the dedicated browse missed items (or failed), so the listing
+      // cannot be trusted for remote deletion pruning.
+      complete: dedicatedComplete && fallback.items.length === 0 && fallback.complete,
+    };
   }
 
   private async applyLibraryFilter(
@@ -3583,7 +3651,7 @@ export class YouTubeMusicDataSource extends DataSource {
   async getCachedLibrary(): Promise<LibrarySnapshot | null> {
     await this.ensureAccountContext();
     if (!this.activeSlotId) return null;
-    const cached = await getCachedJson<LibrarySnapshot>(
+    const cached = await this.store.getJson<LibrarySnapshot>(
       this.getLibraryCacheKey(),
       { category: "library" },
     );
@@ -3605,6 +3673,7 @@ export class YouTubeMusicDataSource extends DataSource {
     const result = await fetchWithCachePolicy<LibrarySnapshot>({
       cacheKey: initialCacheKey,
       category: "library",
+      store: this.store,
       forceRefresh: options?.forceRefresh,
       isValid: (value) => this.hasLibraryContent(value),
       shouldPersist: (value) =>
@@ -3631,7 +3700,7 @@ export class YouTubeMusicDataSource extends DataSource {
         this.assertAccountEpoch(startAccountEpoch, startSlotId);
         if (this.getActiveCacheScope() !== initialScope && this.hasLibraryContent(value)) {
           migratedScopeSnapshot = value;
-          await setCachedJson(this.getLibraryCacheKey(), value, { category: "library" });
+          await this.store.setJson(this.getLibraryCacheKey(), value, { category: "library" });
         }
         return value;
       },
@@ -3648,7 +3717,75 @@ export class YouTubeMusicDataSource extends DataSource {
       || library.recentlyPlayed.length > 0;
   }
 
-  private async fetchLibraryFresh(
+  /**
+   * Diffs a freshly fetched library against the previous cached library snapshot without
+   * making any additional API calls, pruning tracks/descriptions/sessions/membership for
+   * playlists that disappeared remotely.
+   *
+   * Requires a verified-complete playlist listing (`playlistsComplete`) and fences every await
+   * against the captured account epoch/scope so an in-flight account switch can never prune
+   * entries in the newly active account's namespace.
+   */
+  protected async pruneDeletedPlaylistCaches(
+    nextLibrary: LibrarySnapshot,
+    options: {
+      expectedAccountEpoch: number;
+      expectedSlotId: string | null;
+      targetScope: string;
+      playlistsComplete: boolean;
+    },
+  ): Promise<void> {
+    if (!options.playlistsComplete || !this.hasLibraryContent(nextLibrary)) return;
+    const assertScopeCurrent = () => {
+      this.assertAccountEpoch(options.expectedAccountEpoch, options.expectedSlotId);
+      if (this.getActiveCacheScope() !== options.targetScope) {
+        throw new Error("Account scope changed while pruning deleted playlists.");
+      }
+    };
+    assertScopeCurrent();
+
+    const libraryCacheKey = this.getLibraryCacheKey(options.targetScope);
+    const previousEntry = await this.store.getEntryWithMeta<LibrarySnapshot>(
+      libraryCacheKey,
+      {
+        category: "library",
+        allowRetentionExpiredFallback: true,
+      },
+    );
+    assertScopeCurrent();
+
+    const previousPlaylists = previousEntry.value?.playlists;
+    if (!previousPlaylists?.length) return;
+
+    const nextIds = new Set(
+      nextLibrary.playlists.map((item) => this.normalizePlaylistId(item.id)),
+    );
+    const removedPlaylists = previousPlaylists.filter((item) => {
+      const normalized = this.normalizePlaylistId(item.id);
+      return normalized !== LIKED_SONGS_PLAYLIST_ID && !nextIds.has(normalized);
+    });
+    if (removedPlaylists.length === 0) return;
+
+    for (const removed of removedPlaylists) {
+      assertScopeCurrent();
+      this.invalidatePlaylistPageSessionsFor(removed.id);
+      const normalized = this.normalizePlaylistId(removed.id);
+      const candidateIds = new Set([removed.id, normalized, `VL${normalized}`]);
+      for (const candidateId of candidateIds) {
+        assertScopeCurrent();
+        await this.store.removeKey(this.getPlaylistTrackCacheKey(candidateId, options.targetScope));
+        assertScopeCurrent();
+        await this.store.removeKey(
+          this.getPlaylistDescriptionCacheKey(candidateId, options.targetScope),
+        );
+      }
+      assertScopeCurrent();
+      reconcilePlaylistTrackMembership(removed, []);
+      emitCacheInvalidation({ type: "playlist", playlistId: removed.id }, "clear");
+    }
+  }
+
+  protected async fetchLibraryFresh(
     expectedAccountEpoch: number,
     expectedSlotId: string | null,
   ): Promise<LibrarySnapshot> {
@@ -3685,9 +3822,9 @@ export class YouTubeMusicDataSource extends DataSource {
       }
     }
 
-    const [albumItems, playlistItems, artistItems, songItems, recentItems] = await Promise.all([
+    const [albumItems, playlistSection, artistItems, songItems, recentItems] = await Promise.all([
       this.loadLibrarySection(client, "FEmusic_liked_albums", libraryLanding, "Albums", ["album"]),
-      this.loadLibrarySection(client, "FEmusic_liked_playlists", libraryLanding, "Playlists", ["playlist"]),
+      this.loadLibrarySectionResult(client, "FEmusic_liked_playlists", libraryLanding, "Playlists", ["playlist"]),
       /*
        * Artists are derivable from albums and liked songs, but only this section carries their
        * photos — an artist reference on a track is a name and a channel id, nothing else.
@@ -3701,6 +3838,7 @@ export class YouTubeMusicDataSource extends DataSource {
       // already more than the UI shows. Raise if a full history view ever needs it.
       this.collectAllMusicItems(client, historyResponse, new Set(["song", "video"]), "history", 3),
     ]);
+    const playlistItems = playlistSection.items;
     this.assertAccountEpoch(expectedAccountEpoch, expectedSlotId);
 
     const parsedAlbums = this.uniqueById(albumItems.map((item) => this.toAlbum(item)).filter((item): item is Album => Boolean(item)));
@@ -3765,7 +3903,7 @@ export class YouTubeMusicDataSource extends DataSource {
     // bandwidth/CPU first play would otherwise need is free from here until they press play.
     this.warmPlayback();
 
-    return {
+    const nextLibrary: LibrarySnapshot = {
       account: {
         name: this.musicAccountName,
         artworkUrl: this.musicAccountArtworkUrl ?? undefined,
@@ -3778,6 +3916,14 @@ export class YouTubeMusicDataSource extends DataSource {
       librarySongs,
       recentlyPlayed,
     };
+    const targetScope = this.getActiveCacheScope();
+    await this.pruneDeletedPlaylistCaches(nextLibrary, {
+      expectedAccountEpoch,
+      expectedSlotId,
+      targetScope,
+      playlistsComplete: playlistSection.complete,
+    });
+    return nextLibrary;
   }
 
   async getAlbumTracks(album: Album, onUpdate?: (tracks: Track[]) => void): Promise<Track[]> {
@@ -4347,13 +4493,17 @@ export class YouTubeMusicDataSource extends DataSource {
 
   private async updateCachedLibrary(
     transform: (library: LibrarySnapshot) => LibrarySnapshot | null,
+    options: { allowDuringActiveMutation?: boolean } = {},
   ): Promise<void> {
     const libraryCacheKey = this.getLibraryCacheKey();
-    const cached = await getCachedJson<LibrarySnapshot>(libraryCacheKey, { category: "library" });
+    const cached = await this.store.getJson<LibrarySnapshot>(libraryCacheKey, { category: "library" });
     if (!cached) return;
     const updated = transform(cached);
     if (!updated) return;
-    await setCachedJson(libraryCacheKey, updated, { category: "library" });
+    await this.store.setJson(libraryCacheKey, updated, {
+      category: "library",
+      allowDuringActiveMutation: options.allowDuringActiveMutation,
+    });
   }
 
   async getPlaylistTracks(
@@ -4782,7 +4932,7 @@ export class YouTubeMusicDataSource extends DataSource {
       throw new Error("Sign in to YouTube Music before creating playlists.");
     }
 
-    const endLibraryMutation = cacheStore.beginKeyMutation(this.getLibraryCacheKey());
+    const endLibraryMutation = this.store.beginKeyMutation(this.getLibraryCacheKey());
     try {
       const client = await this.getMusicClient();
       const result = await client.playlist.create(title, trackIds);
@@ -4822,8 +4972,8 @@ export class YouTubeMusicDataSource extends DataSource {
       throw new Error("Sign in to YouTube Music before renaming playlists.");
     }
 
-    const endLibraryMutation = cacheStore.beginKeyMutation(this.getLibraryCacheKey());
-    const endPlaylistMutation = cacheStore.beginKeyMutation(this.getPlaylistTrackCacheKey(playlist.id));
+    const endLibraryMutation = this.store.beginKeyMutation(this.getLibraryCacheKey());
+    const endPlaylistMutation = this.store.beginKeyMutation(this.getPlaylistTrackCacheKey(playlist.id));
     try {
       const client = await this.getMusicClient();
       await client.playlist.setName(this.editablePlaylistId(playlist.id), title);
@@ -4853,9 +5003,9 @@ export class YouTubeMusicDataSource extends DataSource {
     this.invalidatePlaylistPageSessionsFor(playlist.id);
     const tracksCacheKey = this.getPlaylistTrackCacheKey(playlist.id);
     const descCacheKey = this.getPlaylistDescriptionCacheKey(playlist.id);
-    const endTracksMutation = cacheStore.beginKeyMutation(tracksCacheKey);
-    const endDescMutation = cacheStore.beginKeyMutation(descCacheKey);
-    const endLibraryMutation = cacheStore.beginKeyMutation(this.getLibraryCacheKey());
+    const endTracksMutation = this.store.beginKeyMutation(tracksCacheKey);
+    const endDescMutation = this.store.beginKeyMutation(descCacheKey);
+    const endLibraryMutation = this.store.beginKeyMutation(this.getLibraryCacheKey());
     try {
       const client = await this.getMusicClient();
       const playlistId = this.editablePlaylistId(playlist.id);
@@ -4868,8 +5018,8 @@ export class YouTubeMusicDataSource extends DataSource {
       endTracksMutation();
       endDescMutation();
       endLibraryMutation();
-      await removeCachedKey(tracksCacheKey);
-      await removeCachedKey(descCacheKey);
+      await this.store.removeKey(tracksCacheKey);
+      await this.store.removeKey(descCacheKey);
       const targetBareId = this.normalizePlaylistId(playlist.id);
       await this.updateCachedLibrary((cached) => ({
         ...cached,
@@ -4878,7 +5028,7 @@ export class YouTubeMusicDataSource extends DataSource {
         ),
       }));
       reconcilePlaylistTrackMembership(playlist, []);
-      emitCacheInvalidation({ type: "playlist", playlistId: playlist.id }, "mutation");
+      emitCacheInvalidation({ type: "playlist", playlistId: playlist.id }, "clear");
       emitCacheInvalidation({ type: "library" }, "mutation");
       logInternalInfo("YouTubeMusicDataSource.deletePlaylist", { playlistId });
     } finally {
@@ -4910,7 +5060,7 @@ export class YouTubeMusicDataSource extends DataSource {
 
     this.invalidatePlaylistPageSessionsFor(playlist.id);
     const cacheKey = this.getPlaylistTrackCacheKey(playlist.id);
-    const endPlaylistMutation = cacheStore.beginKeyMutation(cacheKey);
+    const endPlaylistMutation = this.store.beginKeyMutation(cacheKey);
     try {
       const client = await this.getMusicClient();
       await client.playlist.moveVideo(
@@ -4920,7 +5070,7 @@ export class YouTubeMusicDataSource extends DataSource {
       );
       endPlaylistMutation();
 
-      const cachedTracks = await getCachedJson<Track[]>(cacheKey, { category: "playlist" });
+      const cachedTracks = await this.store.getJson<Track[]>(cacheKey, { category: "playlist" });
       if (cachedTracks) {
         const movedIndex = cachedTracks.findIndex((item) => item.playlistItemId === movedId);
         const predecessorIndex = predecessorTrack?.playlistItemId
@@ -4935,7 +5085,7 @@ export class YouTubeMusicDataSource extends DataSource {
           updated.splice(insertIndex, 0, removed);
           await this.persistCompletePlaylistSnapshot(playlist, updated, { cacheKey });
         } else {
-          await removeCachedKey(cacheKey);
+          await this.store.removeKey(cacheKey);
         }
       }
       emitCacheInvalidation({ type: "playlist", playlistId: playlist.id }, "mutation");
@@ -5011,7 +5161,7 @@ export class YouTubeMusicDataSource extends DataSource {
 
     this.invalidatePlaylistPageSessionsFor(playlist.id);
     const cacheKey = this.getPlaylistTrackCacheKey(playlist.id);
-    const endPlaylistMutation = cacheStore.beginKeyMutation(cacheKey);
+    const endPlaylistMutation = this.store.beginKeyMutation(cacheKey);
 
     try {
       const client = await this.getMusicClient();
@@ -5095,7 +5245,7 @@ export class YouTubeMusicDataSource extends DataSource {
     if (!this.musicCookie) {
       throw new Error("Sign in to YouTube Music to update your library.");
     }
-    const endLibraryMutation = cacheStore.beginKeyMutation(this.getLibraryCacheKey());
+    const endLibraryMutation = this.store.beginKeyMutation(this.getLibraryCacheKey());
     const client = await this.getMusicClient();
     const playlistId = playlist.id.startsWith("VL") ? playlist.id.slice(2) : playlist.id;
     try {
@@ -5223,7 +5373,7 @@ export class YouTubeMusicDataSource extends DataSource {
 
     this.invalidatePlaylistPageSessionsFor(playlist.id);
     const cacheKey = this.getPlaylistTrackCacheKey(playlist.id);
-    const endPlaylistMutation = cacheStore.beginKeyMutation(cacheKey);
+    const endPlaylistMutation = this.store.beginKeyMutation(cacheKey);
 
     try {
       const client = await this.getMusicClient();
@@ -5244,13 +5394,23 @@ export class YouTubeMusicDataSource extends DataSource {
         throw new Error(`Playlist edit returned HTTP ${response.status_code}.`);
       }
 
-      endPlaylistMutation();
-      const cachedTracks = await getCachedJson<Track[]>(cacheKey, { category: "playlist" });
-      if (cachedTracks) {
-        const filtered = cachedTracks.filter((item) => item.playlistItemId !== track.playlistItemId);
-        await this.persistCompletePlaylistSnapshot(playlist, filtered, { cacheKey });
-      }
-      emitCacheInvalidation({ type: "playlist", playlistId: playlist.id }, "mutation");
+      await this.cacheMutationQueue(async () => {
+        endPlaylistMutation();
+        const cachedTracks = await this.store.getJson<Track[]>(cacheKey, { category: "playlist" });
+        if (cachedTracks) {
+          const filtered = cachedTracks.filter((item) => item.playlistItemId !== track.playlistItemId);
+          if (filtered.length > 0) {
+            await this.persistCompletePlaylistSnapshot(playlist, filtered, {
+              cacheKey,
+              allowDuringActiveMutation: true,
+            });
+          } else {
+            await this.store.removeKey(cacheKey);
+            reconcilePlaylistTrackMembership(playlist, []);
+          }
+        }
+        emitCacheInvalidation({ type: "playlist", playlistId: playlist.id }, "mutation");
+      });
 
       logInternalInfo("YouTubeMusicDataSource.removeTrackFromPlaylist success", {
         trackId: track.id,
@@ -5283,9 +5443,11 @@ export class YouTubeMusicDataSource extends DataSource {
       rating,
     });
 
+    const startAccountEpoch = this.accountEpoch;
+    const libraryCacheKey = this.getLibraryCacheKey();
     const likedSongsCacheKey = this.getPlaylistTrackCacheKey(LIKED_SONGS_PLAYLIST_ID);
-    const endLibraryMutation = cacheStore.beginKeyMutation(this.getLibraryCacheKey());
-    const endLikedMutation = cacheStore.beginKeyMutation(likedSongsCacheKey);
+    const endLibraryMutation = this.store.beginKeyMutation(libraryCacheKey);
+    const endLikedMutation = this.store.beginKeyMutation(likedSongsCacheKey);
 
     try {
       const client = await this.getMusicClient();
@@ -5306,34 +5468,39 @@ export class YouTubeMusicDataSource extends DataSource {
        * Liked Songs mirrors the rating locally so the library does not need a refetch. Only a
        * like adds; both "dislike" and "none" remove, because a disliked song is not liked —
        * leaving it in the list would show it as liked until the next full sync.
+       * Serialized via cacheMutationQueue so concurrent like/unlike updates never clobber one another.
        */
-      endLibraryMutation();
-      endLikedMutation();
       const liked = rating === "like";
-      await this.updateCachedLibrary((cachedLibrary) => ({
-        ...cachedLibrary,
-        likedSongs: liked
-          ? this.uniqueById([track, ...cachedLibrary.likedSongs])
-          : cachedLibrary.likedSongs.filter((item) => item.id !== track.id),
-      }));
-      const cachedLikedSongs = await getCachedJson<Track[]>(likedSongsCacheKey, { category: "liked-songs" });
-      if (cachedLikedSongs) {
-        const updatedLiked = liked
-          ? this.uniqueById([track, ...cachedLikedSongs])
-          : cachedLikedSongs.filter((item) => item.id !== track.id);
-        if (updatedLiked.length > 0) {
-          await this.persistCompletePlaylistSnapshot(
-            LIKED_SONGS_PLAYLIST_ID,
-            updatedLiked,
-            { cacheKey: likedSongsCacheKey },
-          );
-        } else {
-          await removeCachedKey(likedSongsCacheKey);
+      await this.cacheMutationQueue(async () => {
+        endLibraryMutation();
+        endLikedMutation();
+        if (this.accountEpoch !== startAccountEpoch) return;
+
+        await this.updateCachedLibrary((cachedLibrary) => ({
+          ...cachedLibrary,
+          likedSongs: liked
+            ? this.uniqueById([track, ...cachedLibrary.likedSongs])
+            : cachedLibrary.likedSongs.filter((item) => item.id !== track.id),
+        }), { allowDuringActiveMutation: true });
+        const cachedLikedSongs = await this.store.getJson<Track[]>(likedSongsCacheKey, { category: "liked-songs" });
+        if (cachedLikedSongs) {
+          const updatedLiked = liked
+            ? this.uniqueById([track, ...cachedLikedSongs])
+            : cachedLikedSongs.filter((item) => item.id !== track.id);
+          if (updatedLiked.length > 0) {
+            await this.persistCompletePlaylistSnapshot(
+              LIKED_SONGS_PLAYLIST_ID,
+              updatedLiked,
+              { cacheKey: likedSongsCacheKey, allowDuringActiveMutation: true },
+            );
+          } else {
+            await this.store.removeKey(likedSongsCacheKey);
+          }
         }
-      }
-      emitCacheInvalidation({ type: "library" }, "mutation");
-      emitCacheInvalidation({ type: "playlist", playlistId: LIKED_SONGS_PLAYLIST_ID }, "mutation");
-      emitCacheInvalidation({ type: "liked-songs" }, "mutation");
+        emitCacheInvalidation({ type: "library" }, "mutation");
+        emitCacheInvalidation({ type: "playlist", playlistId: LIKED_SONGS_PLAYLIST_ID }, "mutation");
+        emitCacheInvalidation({ type: "liked-songs" }, "mutation");
+      });
 
       logInternalInfo("YouTubeMusicDataSource.setTrackRating success", {
         trackId: track.id,

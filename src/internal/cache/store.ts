@@ -184,11 +184,10 @@ export class CacheStore {
     return [...this.disabledCategories];
   }
 
-  getKeyEpoch(key: string, category = inferCacheCategory(key)): number {
+  private getClearEpoch(key: string, category = inferCacheCategory(key)): number {
     let highest = Math.max(
       this.globalEpoch,
       this.categoryEpochs.get(category) ?? 0,
-      this.keyEpochs.get(key) ?? 0,
     );
     for (const [prefix, epoch] of this.prefixEpochs) {
       if (epoch > highest && key.startsWith(prefix)) {
@@ -196,6 +195,13 @@ export class CacheStore {
       }
     }
     return highest;
+  }
+
+  getKeyEpoch(key: string, category = inferCacheCategory(key)): number {
+    return Math.max(
+      this.getClearEpoch(key, category),
+      this.keyEpochs.get(key) ?? 0,
+    );
   }
 
   isKeyEpochCurrent(key: string, expectedEpoch: number, category = inferCacheCategory(key)): boolean {
@@ -391,7 +397,16 @@ export class CacheStore {
       return false;
     }
 
+    const allowDuringActiveMutation = Boolean(
+      options.allowDuringActiveMutation && options.expectedEpoch === undefined,
+    );
     const writeEpoch = options.expectedEpoch ?? this.getKeyEpoch(key, category);
+    const clearEpoch = this.getClearEpoch(key, category);
+    const isWriteStillValid = () => (
+      allowDuringActiveMutation
+        ? this.getClearEpoch(key, category) === clearEpoch
+        : this.isKeyEpochCurrent(key, writeEpoch, category)
+    );
     const policy = getCachePolicy(category, options.profile ?? this.profile);
     const ttlMs = options.retentionTtlMs !== undefined ? options.retentionTtlMs : policy.retentionTtlMs;
 
@@ -405,7 +420,7 @@ export class CacheStore {
 
     return this.enqueueKeyWrite(key, async () => {
       // Re-check inside the per-key serial queue in case state changed while queued or serializing.
-      if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
+      if (this.disabledCategories.has(category) || !isWriteStillValid()) {
         return false;
       }
 
@@ -431,7 +446,7 @@ export class CacheStore {
             logInternalWarn("cache.disk fallback to memory-only", { pathRedacted: true });
           }
           // Re-check privacy/epoch before memoizing so an in-flight toggle cannot leak back in.
-          if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
+          if (this.disabledCategories.has(category) || !isWriteStillValid()) {
             this.memo.delete(key);
             return false;
           }
@@ -446,7 +461,7 @@ export class CacheStore {
         }
         // If a mutation or privacy toggle invalidated this key while `backend.set` was in flight,
         // roll back the stale disk write inside the serial queue before any later write runs.
-        if (this.disabledCategories.has(category) || !this.isKeyEpochCurrent(key, writeEpoch, category)) {
+        if (this.disabledCategories.has(category) || !isWriteStillValid()) {
           await this.backend.remove(key).catch(() => false);
           this.memo.delete(key);
           return false;
