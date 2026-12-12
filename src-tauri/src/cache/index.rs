@@ -56,6 +56,8 @@ impl IndexRecord {
 #[derive(Debug, Default)]
 pub struct CacheIndex {
     records: HashMap<String, IndexRecord>,
+    /// Maps each 64-bit disk filename hash to its owning key for O(1) collision eviction.
+    hash_to_key: HashMap<u64, String>,
     total_bytes: u64,
     dirty: bool,
     generation: u64,
@@ -65,6 +67,14 @@ pub struct CacheIndex {
 impl CacheIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            records: HashMap::with_capacity(capacity),
+            hash_to_key: HashMap::with_capacity(capacity),
+            ..Self::default()
+        }
     }
 
     pub fn index_path(root_dir: &Path) -> PathBuf {
@@ -216,17 +226,19 @@ impl CacheIndex {
         }
         record.write_seq = self.alloc_write_seq();
         // If another key collided on the same 64-bit disk filename hash, drop the displaced
-        // record so `total_bytes` matches the single `<hash>.json` file on disk.
+        // record in O(1) so `total_bytes` matches the single `<hash>.json` file on disk.
         let colliding_key = self
-            .records
-            .values()
-            .find(|existing| existing.key_hash == record.key_hash && existing.key != record.key)
-            .map(|existing| existing.key.clone());
+            .hash_to_key
+            .get(&record.key_hash)
+            .filter(|existing_key| existing_key.as_str() != record.key)
+            .cloned();
         if let Some(old_key) = colliding_key {
             if let Some(displaced) = self.records.remove(&old_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(displaced.size_bytes);
             }
         }
+        self.hash_to_key
+            .insert(record.key_hash, record.key.clone());
         if let Some(previous) = self.records.insert(record.key.clone(), record.clone()) {
             self.total_bytes = self.total_bytes.saturating_sub(previous.size_bytes);
         }
@@ -238,6 +250,13 @@ impl CacheIndex {
 
     pub fn remove(&mut self, key: &str) -> Option<IndexRecord> {
         let removed = self.records.remove(key)?;
+        if self
+            .hash_to_key
+            .get(&removed.key_hash)
+            .is_some_and(|owner| owner == key)
+        {
+            self.hash_to_key.remove(&removed.key_hash);
+        }
         self.total_bytes = self.total_bytes.saturating_sub(removed.size_bytes);
         self.dirty = true;
         self.generation = self.generation.wrapping_add(1);
@@ -277,11 +296,14 @@ impl CacheIndex {
 
     pub fn shrink_to_fit(&mut self) {
         self.records.shrink_to_fit();
+        self.hash_to_key.shrink_to_fit();
     }
 
     pub fn clear(&mut self) {
         self.records.clear();
         self.records.shrink_to_fit();
+        self.hash_to_key.clear();
+        self.hash_to_key.shrink_to_fit();
         self.total_bytes = 0;
         self.dirty = true;
         self.generation = self.generation.wrapping_add(1);
@@ -372,14 +394,17 @@ impl CacheIndex {
                 message: format!("unsupported cache index version {version}"),
             });
         }
-        let count = cursor.read_u64()? as usize;
-        if count > MAX_INDEX_RECORD_COUNT {
+        let count_u64 = cursor.read_u64()?;
+        if count_u64 > MAX_INDEX_RECORD_COUNT as u64 {
             return Err(CommandError {
                 message: "cache index record count exceeds bound".to_string(),
             });
         }
+        let count = usize::try_from(count_u64).map_err(|_| CommandError {
+            message: "cache index record count exceeds bound".to_string(),
+        })?;
 
-        let mut index = Self::new();
+        let mut index = Self::with_capacity(count);
         for _ in 0..count {
             let key_hash = cursor.read_u64()?;
             let key = cursor.read_str()?;
@@ -440,7 +465,8 @@ impl CacheIndex {
 
 fn write_str(buf: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(bytes);
 }
 
@@ -490,12 +516,15 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_str(&mut self) -> Result<String, CommandError> {
-        let len = self.read_u32()? as usize;
-        if len > MAX_INDEX_KEY_BYTES {
+        let len_u32 = self.read_u32()?;
+        if len_u32 > MAX_INDEX_KEY_BYTES as u32 {
             return Err(CommandError {
                 message: "cache index string exceeds bound".to_string(),
             });
         }
+        let len = usize::try_from(len_u32).map_err(|_| CommandError {
+            message: "cache index string exceeds bound".to_string(),
+        })?;
         let raw = self.read_exact(len)?;
         std::str::from_utf8(raw)
             .map(|s| s.to_string())
@@ -703,5 +732,67 @@ mod tests {
         assert_eq!(reloaded.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upsert_displaces_hash_collision_in_o1_and_remove_clears_hash_map() {
+        let mut index = CacheIndex::new();
+        let shared_hash = 0x1234_5678_9abc_def0;
+
+        index
+            .upsert(IndexRecord {
+                key_hash: shared_hash,
+                key: "key-a".to_string(),
+                category: "track".to_string(),
+                size_bytes: 100,
+                updated_at_ms: 1,
+                last_accessed_ms: 1,
+                ttl_ms: None,
+                content_hash: 1,
+                write_seq: 0,
+            })
+            .unwrap();
+        assert_eq!(index.total_bytes(), 100);
+
+        // Colliding hash replaces key-a cleanly and updates total_bytes.
+        index
+            .upsert(IndexRecord {
+                key_hash: shared_hash,
+                key: "key-b".to_string(),
+                category: "track".to_string(),
+                size_bytes: 40,
+                updated_at_ms: 2,
+                last_accessed_ms: 2,
+                ttl_ms: None,
+                content_hash: 2,
+                write_seq: 0,
+            })
+            .unwrap();
+        assert!(index.get("key-a").is_none());
+        assert!(index.get("key-b").is_some());
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.total_bytes(), 40);
+        assert_eq!(
+            index.hash_to_key.get(&shared_hash).map(String::as_str),
+            Some("key-b")
+        );
+
+        assert!(index.remove("key-b").is_some());
+        assert!(!index.hash_to_key.contains_key(&shared_hash));
+        assert_eq!(index.total_bytes(), 0);
+    }
+
+    #[test]
+    fn decode_rejects_record_counts_with_upper_32_bits_set() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(INDEX_MAGIC);
+        buf.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+        // 0x0000_0001_0000_0000 would truncate to 0 on 32-bit targets if cast with `as usize` first.
+        buf.extend_from_slice(&0x0000_0001_0000_0000u64.to_le_bytes());
+        let checksum = hash_bytes(&buf);
+        buf.extend_from_slice(&checksum.to_le_bytes());
+
+        let err = CacheIndex::decode(&buf).unwrap_err();
+        assert!(err.message.contains("exceeds bound"));
     }
 }

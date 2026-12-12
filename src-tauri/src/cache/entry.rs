@@ -391,6 +391,9 @@ pub fn infer_category(key: &str) -> &'static str {
         }
         return "playlist";
     }
+    if key.starts_with("youtube-music:playlist-description:") {
+        return "playlist";
+    }
     if key.starts_with("youtube-music:album-tracks:") {
         return "album";
     }
@@ -402,6 +405,9 @@ pub fn infer_category(key: &str) -> &'static str {
     }
     if key.starts_with("lyrics:") {
         return "lyrics";
+    }
+    if key.starts_with("translate:") {
+        return "translation";
     }
     if key.starts_with("youtube-music:mixed-search:")
         || key.starts_with("youtube-music:search:")
@@ -420,7 +426,7 @@ pub fn infer_category(key: &str) -> &'static str {
 
 pub fn system_time_to_ms(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -572,6 +578,14 @@ mod tests {
         assert_eq!(
             infer_category("acct:slot123:youtube-music:recommendations:v1:vid1"),
             "recommendations"
+        );
+        assert_eq!(
+            infer_category("translate:es:hello"),
+            "translation"
+        );
+        assert_eq!(
+            infer_category("acct:slot123:youtube-music:playlist-description:v1:PLabc"),
+            "playlist"
         );
         assert_eq!(infer_category("acct:malformed-without-colon"), "other");
     }

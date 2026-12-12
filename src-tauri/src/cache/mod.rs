@@ -18,7 +18,7 @@ use self::entry::{
     hash_content, hash_key, infer_category, read_entry, write_bytes_atomic,
     write_entry_atomic_checked, CacheEntry, MAX_CACHE_KEY_BYTES,
 };
-use self::eviction::{delete_paths_under_stripe, plan_eviction};
+use self::eviction::{plan_eviction, try_delete_path_under_stripe};
 use self::index::{CacheIndex, IndexRecord};
 
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -69,6 +69,27 @@ pub struct CacheEntryMeta {
     pub retention_expired: bool,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyCacheStatus {
+    pub exists: bool,
+    pub used_bytes: u64,
+    pub entry_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyCacheMigrateResult {
+    pub imported_count: usize,
+    pub skipped_count: usize,
+}
+
+enum EntryCommitOutcome {
+    Committed,
+    SkippedStaleOrDisabled,
+    Unwritable(Option<String>),
+}
+
 struct CacheInner {
     root_dir: PathBuf,
     entries_dir: PathBuf,
@@ -78,6 +99,8 @@ struct CacheInner {
     category_generations: HashMap<String, u64>,
     read_only_fallback: bool,
     write_error: Option<String>,
+    pending_retries: HashMap<String, u64>,
+    next_retry_id: u64,
     index: CacheIndex,
 }
 
@@ -93,6 +116,66 @@ impl CacheInner {
 
     fn bump_write_generation(&mut self) {
         self.write_generation = self.write_generation.wrapping_add(1);
+    }
+
+    fn register_pending_retry(&mut self, key: &str) -> u64 {
+        self.next_retry_id = self.next_retry_id.wrapping_add(1);
+        if self.next_retry_id == 0 {
+            self.next_retry_id = 1;
+        }
+        let id = self.next_retry_id;
+        self.pending_retries.insert(key.to_string(), id);
+        id
+    }
+
+    fn clear_pending_retry(&mut self, key: &str, retry_id: u64) {
+        if self.pending_retries.get(key) == Some(&retry_id) {
+            self.pending_retries.remove(key);
+        }
+    }
+
+    fn take_pending_retry(&mut self, key: &str, retry_id: u64) -> bool {
+        if self.pending_retries.get(key) == Some(&retry_id) {
+            self.pending_retries.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn index_upsert(&mut self, record: IndexRecord) -> Result<(), CommandError> {
+        self.pending_retries.remove(&record.key);
+        self.index.upsert(record)
+    }
+
+    fn index_try_skip_write(
+        &mut self,
+        key: &str,
+        category: &str,
+        content_hash: u64,
+        ttl_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Option<IndexRecord> {
+        let result = self
+            .index
+            .try_skip_write(key, category, content_hash, ttl_ms, now_ms);
+        if result.is_some() {
+            self.pending_retries.remove(key);
+        }
+        result
+    }
+
+    fn index_remove(&mut self, key: &str) -> Option<IndexRecord> {
+        let removed = self.index.remove(key);
+        if removed.is_some() {
+            self.pending_retries.remove(key);
+        }
+        removed
+    }
+
+    fn index_clear(&mut self) {
+        self.pending_retries.clear();
+        self.index.clear();
     }
 }
 
@@ -141,6 +224,19 @@ fn cache_root(app: &AppHandle) -> Result<PathBuf, CommandError> {
         .map_err(|error| cache_error(format!("cache directory unavailable: {error}")))
 }
 
+fn legacy_cache_root(app: &AppHandle) -> Result<PathBuf, CommandError> {
+    app.path()
+        .app_cache_dir()
+        .map(|path| path.join("data-cache-v1"))
+        .map_err(|error| cache_error(format!("cache directory unavailable: {error}")))
+}
+
+fn is_reusable_public_legacy_key(key: &str) -> bool {
+    key.starts_with("lyrics:")
+        || key.starts_with("translate:")
+        || key.starts_with("youtube-music:track:")
+}
+
 fn read_settings_from_disk(settings_path: &Path) -> (u64, HashSet<String>) {
     let parsed = fs::read(settings_path)
         .ok()
@@ -184,7 +280,7 @@ fn is_ttl_expired(updated_at_ms: u64, ttl_ms: Option<u64>, now_ms: u64) -> bool 
 
 impl CacheState {
     fn stripe_index_for(&self, key: &str) -> usize {
-        (hash_key(key) as usize) % self.stripes.len()
+        (hash_key(key) % (self.stripes.len() as u64)) as usize
     }
 
     fn stripe_for(&self, key: &str) -> &Mutex<()> {
@@ -192,8 +288,9 @@ impl CacheState {
     }
 
     /// Removes and deletes `(key, expected_write_seq)` targets one stripe at a time in ascending
-    /// stripe order. Any key whose `write_seq` changed (rewritten concurrently) is skipped so
-    /// newly written entry files are never deleted behind the index's back.
+    /// stripe order. Files are deleted on disk BEFORE removing records from `CacheIndex`, and any
+    /// key whose `write_seq` changed (rewritten concurrently) is skipped so newly written entry
+    /// files are never deleted behind the index's back.
     fn remove_targets_sync(
         &self,
         root_dir: &Path,
@@ -210,21 +307,20 @@ impl CacheState {
 
         let mut removed_count = 0usize;
         let mut skipped_rewritten = false;
+        let mut first_delete_error: Option<std::io::Error> = None;
 
         for (stripe_idx, bucket) in by_stripe {
             let _stripe = self.stripes[stripe_idx]
                 .lock()
                 .map_err(|_| cache_error("cache key lock unavailable"))?;
 
-            let paths_to_delete = self.with_inner(root_dir.to_path_buf(), |inner| {
-                let mut paths = Vec::new();
+            let to_delete = self.with_inner(root_dir.to_path_buf(), |inner| {
+                let mut candidates = Vec::new();
                 for (key, expected_seq) in bucket {
                     match inner.index.get(&key) {
                         Some(record) if record.write_seq == expected_seq => {
-                            if inner.index.remove(&key).is_some() {
-                                paths.push(entry_path(entries_dir, &key));
-                                removed_count += 1;
-                            }
+                            let path = entry_path(entries_dir, &key);
+                            candidates.push((key, expected_seq, path));
                         }
                         Some(_) => {
                             skipped_rewritten = true;
@@ -232,10 +328,39 @@ impl CacheState {
                         None => {}
                     }
                 }
-                paths
+                candidates
             })?;
 
-            delete_paths_under_stripe(&paths_to_delete);
+            let mut deleted_keys = Vec::with_capacity(to_delete.len());
+            for (key, expected_seq, path) in to_delete {
+                match try_delete_path_under_stripe(&path) {
+                    Ok(()) => deleted_keys.push((key, expected_seq)),
+                    Err(error) => {
+                        if first_delete_error.is_none() {
+                            first_delete_error = Some(error);
+                        }
+                    }
+                }
+            }
+
+            if !deleted_keys.is_empty() {
+                self.with_inner(root_dir.to_path_buf(), |inner| {
+                    for (key, expected_seq) in deleted_keys {
+                        if inner
+                            .index
+                            .get(&key)
+                            .is_some_and(|record| record.write_seq == expected_seq)
+                            && inner.index_remove(&key).is_some()
+                        {
+                            removed_count += 1;
+                        }
+                    }
+                })?;
+            }
+        }
+
+        if let Some(error) = first_delete_error {
+            return Err(cache_error(format!("cache delete failed: {error}")));
         }
 
         Ok((removed_count, skipped_rewritten))
@@ -318,6 +443,8 @@ impl CacheState {
             category_generations: HashMap::new(),
             read_only_fallback: false,
             write_error: None,
+            pending_retries: HashMap::new(),
+            next_retry_id: 0,
             index,
         });
         Ok((inner.root_dir.clone(), inner.entries_dir.clone()))
@@ -413,53 +540,83 @@ impl CacheState {
             .lock()
             .map_err(|_| cache_error("cache key lock unavailable"))?;
 
-        // Fast expiry check in RAM when destructive expiry is requested so expired reads skip disk I/O.
-        if !allow_expired {
-            let pre_expired = self.with_inner(root_dir.to_path_buf(), |inner| {
-                if inner.index.get(key).is_some_and(|r| r.is_expired(now_ms)) {
-                    inner.index.remove(key);
-                    true
-                } else {
-                    false
+        enum FastCheck {
+            Miss,
+            Expired,
+            Proceed,
+        }
+
+        let fast_check = self.with_inner(root_dir.to_path_buf(), |inner| {
+            let Some(record) = inner.index.get(key) else {
+                return FastCheck::Miss;
+            };
+            if inner.disabled_categories.contains(&record.category) {
+                return FastCheck::Miss;
+            }
+            if !allow_expired && record.is_expired(now_ms) {
+                return FastCheck::Expired;
+            }
+            FastCheck::Proceed
+        })?;
+
+        match fast_check {
+            FastCheck::Miss => return Ok(None),
+            FastCheck::Expired => {
+                if try_delete_path_under_stripe(&path).is_ok() {
+                    let _ = self.with_inner(root_dir.to_path_buf(), |inner| {
+                        inner.index_remove(key).is_some()
+                    })?;
                 }
-            })?;
-            if pre_expired {
-                let _ = fs::remove_file(&path);
                 return Ok(None);
             }
+            FastCheck::Proceed => {}
         }
 
         // Check disk for payload and self-heal if the file is missing or corrupt.
         let disk_entry = read_entry(&path).filter(|entry| entry.key == key);
         let Some(entry) = disk_entry else {
-            let _ = fs::remove_file(&path);
-            let _ = self.with_inner(root_dir.to_path_buf(), |inner| {
-                inner.index.remove(key).is_some()
-            })?;
+            if try_delete_path_under_stripe(&path).is_ok() {
+                let _ = self.with_inner(root_dir.to_path_buf(), |inner| {
+                    inner.index_remove(key).is_some()
+                })?;
+            }
             return Ok(None);
         };
 
         enum ReadOutcome {
+            Miss,
             Expired,
             Hit(CacheEntryMeta, bool),
         }
 
         let outcome = self.with_inner(root_dir.to_path_buf(), |inner| {
-            let (authoritative_updated_at_ms, authoritative_ttl_ms) = match inner.index.get(key) {
-                Some(r) => (r.updated_at_ms, r.ttl_ms),
-                None => (entry.updated_at_ms, entry.ttl_ms),
+            let Some((authoritative_updated_at_ms, authoritative_ttl_ms, indexed_category)) =
+                inner
+                    .index
+                    .get(key)
+                    .map(|r| (r.updated_at_ms, r.ttl_ms, r.category.clone()))
+            else {
+                return ReadOutcome::Miss;
             };
+            if inner.disabled_categories.contains(&indexed_category)
+                || inner.disabled_categories.contains(&entry.category)
+            {
+                return ReadOutcome::Miss;
+            }
             let retention_expired =
                 is_ttl_expired(authoritative_updated_at_ms, authoritative_ttl_ms, now_ms);
             if retention_expired && !allow_expired {
-                inner.index.remove(key);
                 return ReadOutcome::Expired;
             }
 
             let record = inner.index.record_access(key, now_ms).cloned();
             let (updated_at_ms, ttl_ms, category) = match record {
                 Some(r) => (r.updated_at_ms, r.ttl_ms, r.category),
-                None => (entry.updated_at_ms, entry.ttl_ms, entry.category.clone()),
+                None => (
+                    authoritative_updated_at_ms,
+                    authoritative_ttl_ms,
+                    indexed_category,
+                ),
             };
             let dirty = inner.index.is_dirty();
             ReadOutcome::Hit(
@@ -475,8 +632,13 @@ impl CacheState {
         })?;
 
         match outcome {
+            ReadOutcome::Miss => Ok(None),
             ReadOutcome::Expired => {
-                let _ = fs::remove_file(&path);
+                if try_delete_path_under_stripe(&path).is_ok() {
+                    let _ = self.with_inner(root_dir.to_path_buf(), |inner| {
+                        inner.index_remove(key).is_some()
+                    })?;
+                }
                 Ok(None)
             }
             ReadOutcome::Hit(meta, dirty) => Ok(Some((meta, dirty))),
@@ -501,8 +663,7 @@ impl CacheState {
                 return Ok(false);
             }
             inner
-                .index
-                .upsert(IndexRecord::from_entry(entry, size_bytes, now_ms))
+                .index_upsert(IndexRecord::from_entry(entry, size_bytes, now_ms))
                 .map(|()| true)
         })??;
 
@@ -529,6 +690,105 @@ impl CacheState {
             );
         }
         Some(message)
+    }
+
+    fn write_and_commit_entry_under_stripe<'a>(
+        &'a self,
+        root_dir: &Path,
+        entries_dir: &Path,
+        stripe_guard: std::sync::MutexGuard<'a, ()>,
+        entry: &CacheEntry,
+        generations: (u64, u64),
+        now_ms: u64,
+    ) -> Result<EntryCommitOutcome, CommandError> {
+        let path = entry_path(entries_dir, &entry.key);
+        let (write_gen, cat_gen) = generations;
+        match write_entry_atomic_checked(&path, entry) {
+            Ok(size_bytes) => {
+                let committed =
+                    self.commit_written_entry(root_dir, &path, entry, size_bytes, generations, now_ms)?;
+                Ok(if committed {
+                    EntryCommitOutcome::Committed
+                } else {
+                    EntryCommitOutcome::SkippedStaleOrDisabled
+                })
+            }
+            Err(first_error) => {
+                if first_error.is_unwritable {
+                    return Ok(EntryCommitOutcome::Unwritable(
+                        self.mark_unwritable(root_dir, first_error.kind),
+                    ));
+                }
+                if !first_error.may_be_disk_full {
+                    return Err(first_error.command);
+                }
+                // Register a per-key retry token before releasing this key's stripe so any
+                // concurrent write, skip-write, or delete for `entry.key` aborts this stale retry.
+                let (retry_id, half_budget) = self.with_inner(root_dir.to_path_buf(), |inner| {
+                    (inner.register_pending_retry(&entry.key), inner.max_bytes / 2)
+                })?;
+                drop(stripe_guard);
+
+                let reclaimed = match self.evict_to_budget_sync(
+                    root_dir,
+                    entries_dir,
+                    Some(half_budget),
+                    now_ms,
+                ) {
+                    Ok(reclaimed) if reclaimed > 0 => reclaimed,
+                    Ok(_) => {
+                        let _ = self.with_inner(root_dir.to_path_buf(), |inner| {
+                            inner.clear_pending_retry(&entry.key, retry_id);
+                        });
+                        return Err(first_error.command);
+                    }
+                    Err(err) => {
+                        let _ = self.with_inner(root_dir.to_path_buf(), |inner| {
+                            inner.clear_pending_retry(&entry.key, retry_id);
+                        });
+                        return Err(err);
+                    }
+                };
+                let _ = reclaimed;
+
+                let _retry_stripe = match self.stripe_for(&entry.key).lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _ = self.with_inner(root_dir.to_path_buf(), |inner| {
+                            inner.clear_pending_retry(&entry.key, retry_id);
+                        });
+                        return Err(cache_error("cache key lock unavailable"));
+                    }
+                };
+                // Re-check per-key retry token and global/category gates before spending disk I/O.
+                let still_allowed = self.with_inner(root_dir.to_path_buf(), |inner| {
+                    inner.take_pending_retry(&entry.key, retry_id)
+                        && !inner.read_only_fallback
+                        && !inner.disabled_categories.contains(&entry.category)
+                        && inner.write_generation == write_gen
+                        && inner.category_generation(&entry.category) == cat_gen
+                })?;
+                if !still_allowed {
+                    return Ok(EntryCommitOutcome::SkippedStaleOrDisabled);
+                }
+                let size_bytes = match write_entry_atomic_checked(&path, entry) {
+                    Ok(size) => size,
+                    Err(retry_err) if retry_err.is_unwritable => {
+                        return Ok(EntryCommitOutcome::Unwritable(
+                            self.mark_unwritable(root_dir, retry_err.kind),
+                        ));
+                    }
+                    Err(retry_err) => return Err(retry_err.command),
+                };
+                let committed =
+                    self.commit_written_entry(root_dir, &path, entry, size_bytes, generations, now_ms)?;
+                Ok(if committed {
+                    EntryCommitOutcome::Committed
+                } else {
+                    EntryCommitOutcome::SkippedStaleOrDisabled
+                })
+            }
+        }
     }
 
     fn set_entry_sync(
@@ -567,7 +827,7 @@ impl CacheState {
         }
 
         let committed = {
-            let _stripe = self
+            let stripe_guard = self
                 .stripe_for(&key)
                 .lock()
                 .map_err(|_| cache_error("cache key lock unavailable"))?;
@@ -587,8 +847,7 @@ impl CacheState {
                 }
                 if path.is_file()
                     && inner
-                        .index
-                        .try_skip_write(&key, &resolved_category, content_hash, ttl_ms, now_ms)
+                        .index_try_skip_write(&key, &resolved_category, content_hash, ttl_ms, now_ms)
                         .is_some()
                 {
                     return PreWriteCheck::BlockedOrSkipped {
@@ -614,74 +873,22 @@ impl CacheState {
             };
 
             let entry = CacheEntry::new(key.clone(), value, Some(resolved_category), now_ms, ttl_ms);
-            match write_entry_atomic_checked(&path, &entry) {
-                Ok(size_bytes) => self.commit_written_entry(
-                    root_dir,
-                    &path,
-                    &entry,
-                    size_bytes,
-                    (write_gen, cat_gen),
-                    now_ms,
-                )?,
-                Err(first_error) => {
-                    if first_error.is_unwritable {
-                        let message = self.mark_unwritable(root_dir, first_error.kind);
-                        return Ok(CacheWriteResult {
-                            changed: false,
-                            writable: false,
-                            write_error: message,
-                        });
-                    }
-                    if !first_error.may_be_disk_full {
-                        return Err(first_error.command);
-                    }
-                    // Release this key's stripe before acquiring eviction stripes, then re-acquire for retry.
-                    drop(_stripe);
-                    let half_budget =
-                        self.with_inner(root_dir.to_path_buf(), |inner| inner.max_bytes / 2)?;
-                    let reclaimed =
-                        self.evict_to_budget_sync(root_dir, &entries_dir, Some(half_budget), now_ms)?;
-                    if reclaimed == 0 {
-                        return Err(first_error.command);
-                    }
-                    let _retry_stripe = self
-                        .stripe_for(&key)
-                        .lock()
-                        .map_err(|_| cache_error("cache key lock unavailable"))?;
-                    // Re-check gate before spending disk I/O on retry.
-                    let still_allowed = self.with_inner(root_dir.to_path_buf(), |inner| {
-                        !inner.read_only_fallback
-                            && !inner.disabled_categories.contains(&entry.category)
-                            && inner.write_generation == write_gen
-                            && inner.category_generation(&entry.category) == cat_gen
-                    })?;
-                    if !still_allowed {
-                        return Ok(CacheWriteResult {
-                            changed: false,
-                            writable: true,
-                            write_error: None,
-                        });
-                    }
-                    let size_bytes = match write_entry_atomic_checked(&path, &entry) {
-                        Ok(size) => size,
-                        Err(retry_err) if retry_err.is_unwritable => {
-                            let message = self.mark_unwritable(root_dir, retry_err.kind);
-                            return Ok(CacheWriteResult {
-                                changed: false,
-                                writable: false,
-                                write_error: message,
-                            });
-                        }
-                        Err(retry_err) => return Err(retry_err.command),
-                    };
-                    self.commit_written_entry(
-                        root_dir,
-                        &path,
-                        &entry,
-                        size_bytes,
-                        (write_gen, cat_gen),
-                        now_ms,
-                    )?
+            match self.write_and_commit_entry_under_stripe(
+                root_dir,
+                &entries_dir,
+                stripe_guard,
+                &entry,
+                (write_gen, cat_gen),
+                now_ms,
+            )? {
+                EntryCommitOutcome::Committed => true,
+                EntryCommitOutcome::SkippedStaleOrDisabled => false,
+                EntryCommitOutcome::Unwritable(message) => {
+                    return Ok(CacheWriteResult {
+                        changed: false,
+                        writable: false,
+                        write_error: message,
+                    });
                 }
             }
         };
@@ -714,11 +921,18 @@ impl CacheState {
             .lock()
             .map_err(|_| cache_error("cache key lock unavailable"))?;
 
-        let removed = self.with_inner(root_dir.to_path_buf(), |inner| {
-            inner.index.remove(key).is_some()
+        let owns_disk_file = self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.index.get(key).is_some()
         })?;
-        let _ = fs::remove_file(&path);
-        Ok(removed)
+        let should_delete_disk =
+            owns_disk_file || read_entry(&path).is_some_and(|entry| entry.key == key);
+        if should_delete_disk {
+            try_delete_path_under_stripe(&path)
+                .map_err(|error| cache_error(format!("cache remove failed: {error}")))?;
+        }
+        self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.index_remove(key).is_some()
+        })
     }
 
     fn invalidate_prefix_sync(&self, root_dir: &Path, prefix: &str) -> Result<usize, CommandError> {
@@ -781,8 +995,16 @@ impl CacheState {
             })?
         };
 
+        let mut first_clear_error: Option<CommandError> = None;
         for category in to_clear {
-            let _ = self.clear_category_sync(root_dir, &category)?;
+            if let Err(error) = self.clear_category_sync(root_dir, &category) {
+                if first_clear_error.is_none() {
+                    first_clear_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_clear_error {
+            return Err(error);
         }
 
         self.stats_sync(root_dir)
@@ -864,7 +1086,7 @@ impl CacheState {
 
         let stats = self.with_inner(root_dir.to_path_buf(), |inner| {
             inner.bump_write_generation();
-            inner.index.clear();
+            inner.index_clear();
             inner.read_only_fallback = false;
             inner.write_error = None;
             CacheStats {
@@ -903,6 +1125,285 @@ impl CacheState {
             inner.index.shrink_to_fit();
         }
         Ok(())
+    }
+
+    fn legacy_status_sync(legacy_root: &Path) -> Result<LegacyCacheStatus, CommandError> {
+        let Ok(root_meta) = fs::symlink_metadata(legacy_root) else {
+            return Ok(LegacyCacheStatus {
+                exists: false,
+                used_bytes: 0,
+                entry_count: 0,
+            });
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Ok(LegacyCacheStatus {
+                exists: false,
+                used_bytes: 0,
+                entry_count: 0,
+            });
+        }
+
+        let entries_dir = legacy_root.join("entries");
+        let Ok(entries_meta) = fs::symlink_metadata(&entries_dir) else {
+            return Ok(LegacyCacheStatus {
+                exists: true,
+                used_bytes: 0,
+                entry_count: 0,
+            });
+        };
+        if entries_meta.file_type().is_symlink() || !entries_meta.is_dir() {
+            return Ok(LegacyCacheStatus {
+                exists: true,
+                used_bytes: 0,
+                entry_count: 0,
+            });
+        }
+
+        let mut used_bytes = 0u64;
+        let mut entry_count = 0usize;
+        let Ok(dir_entries) = fs::read_dir(&entries_dir) else {
+            return Ok(LegacyCacheStatus {
+                exists: true,
+                used_bytes: 0,
+                entry_count: 0,
+            });
+        };
+        for item in dir_entries.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let path = item.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(meta) = item.metadata() {
+                used_bytes = used_bytes.saturating_add(meta.len());
+                entry_count += 1;
+            }
+        }
+
+        Ok(LegacyCacheStatus {
+            exists: true,
+            used_bytes,
+            entry_count,
+        })
+    }
+
+    fn migrate_legacy_sync(
+        &self,
+        root_dir: &Path,
+        legacy_root: &Path,
+        now_ms: u64,
+    ) -> Result<LegacyCacheMigrateResult, CommandError> {
+        let Ok(root_meta) = fs::symlink_metadata(legacy_root) else {
+            return Ok(LegacyCacheMigrateResult {
+                imported_count: 0,
+                skipped_count: 0,
+            });
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Ok(LegacyCacheMigrateResult {
+                imported_count: 0,
+                skipped_count: 0,
+            });
+        }
+
+        let legacy_entries_dir = legacy_root.join("entries");
+        let Ok(entries_meta) = fs::symlink_metadata(&legacy_entries_dir) else {
+            return Ok(LegacyCacheMigrateResult {
+                imported_count: 0,
+                skipped_count: 0,
+            });
+        };
+        if entries_meta.file_type().is_symlink() || !entries_meta.is_dir() {
+            return Ok(LegacyCacheMigrateResult {
+                imported_count: 0,
+                skipped_count: 0,
+            });
+        }
+
+        let (_, entries_dir) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
+        let dir_entries = fs::read_dir(&legacy_entries_dir)
+            .map_err(|error| cache_error(format!("legacy cache read failed: {error}")))?;
+
+        let mut imported_count = 0usize;
+        let mut skipped_count = 0usize;
+
+        for item in dir_entries.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let src_path = item.path();
+            if src_path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+
+            let Some(mut entry) = read_entry(&src_path) else {
+                skipped_count += 1;
+                continue;
+            };
+            if entry.updated_at_ms == 0 {
+                entry.updated_at_ms = now_ms;
+            }
+            if !is_reusable_public_legacy_key(&entry.key) {
+                skipped_count += 1;
+                continue;
+            }
+
+            let dest_path = entry_path(&entries_dir, &entry.key);
+            let outcome = {
+                let stripe_guard = self
+                    .stripe_for(&entry.key)
+                    .lock()
+                    .map_err(|_| cache_error("cache key lock unavailable"))?;
+
+                enum PreMigrateCheck {
+                    Unwritable(String),
+                    Skip,
+                    CheckExisting,
+                    Proceed { write_gen: u64, cat_gen: u64 },
+                }
+
+                let check = self.with_inner(root_dir.to_path_buf(), |inner| {
+                    if inner.read_only_fallback {
+                        return PreMigrateCheck::Unwritable(
+                            inner
+                                .write_error
+                                .clone()
+                                .unwrap_or_else(|| "cache folder is unwritable".to_string()),
+                        );
+                    }
+                    if inner.disabled_categories.contains(&entry.category) {
+                        return PreMigrateCheck::Skip;
+                    }
+                    if inner.index.get(&entry.key).is_some() && dest_path.is_file() {
+                        return PreMigrateCheck::CheckExisting;
+                    }
+                    PreMigrateCheck::Proceed {
+                        write_gen: inner.write_generation,
+                        cat_gen: inner.category_generation(&entry.category),
+                    }
+                })?;
+
+                match check {
+                    PreMigrateCheck::Unwritable(msg) => return Err(cache_error(msg)),
+                    PreMigrateCheck::Skip => {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    PreMigrateCheck::CheckExisting => {
+                        // Only skip if the existing v2 file on disk actually parses for `entry.key`;
+                        // a corrupt v2 entry is recovered from the valid v1 copy.
+                        let existing_valid = read_entry(&dest_path)
+                            .is_some_and(|existing| existing.key == entry.key);
+                        if existing_valid {
+                            skipped_count += 1;
+                            continue;
+                        }
+                        let recheck = self.with_inner(root_dir.to_path_buf(), |inner| {
+                            if inner.read_only_fallback {
+                                return Err(cache_error(
+                                    inner
+                                        .write_error
+                                        .clone()
+                                        .unwrap_or_else(|| "cache folder is unwritable".to_string()),
+                                ));
+                            }
+                            if inner.disabled_categories.contains(&entry.category) {
+                                return Ok(None);
+                            }
+                            Ok(Some((
+                                inner.write_generation,
+                                inner.category_generation(&entry.category),
+                            )))
+                        })??;
+                        let Some((write_gen, cat_gen)) = recheck else {
+                            skipped_count += 1;
+                            continue;
+                        };
+                        self.write_and_commit_entry_under_stripe(
+                            root_dir,
+                            &entries_dir,
+                            stripe_guard,
+                            &entry,
+                            (write_gen, cat_gen),
+                            now_ms,
+                        )?
+                    }
+                    PreMigrateCheck::Proceed { write_gen, cat_gen } => self
+                        .write_and_commit_entry_under_stripe(
+                            root_dir,
+                            &entries_dir,
+                            stripe_guard,
+                            &entry,
+                            (write_gen, cat_gen),
+                            now_ms,
+                        )?,
+                }
+            };
+
+            match outcome {
+                EntryCommitOutcome::Committed => {
+                    imported_count += 1;
+                    if imported_count.is_multiple_of(128) {
+                        let over_budget = self.with_inner(root_dir.to_path_buf(), |inner| {
+                            inner.max_bytes > 0 && inner.index.total_bytes() > inner.max_bytes
+                        })?;
+                        if over_budget {
+                            let _ =
+                                self.evict_to_budget_sync(root_dir, &entries_dir, None, now_ms)?;
+                        }
+                    }
+                }
+                EntryCommitOutcome::SkippedStaleOrDisabled => {
+                    skipped_count += 1;
+                }
+                EntryCommitOutcome::Unwritable(message) => {
+                    return Err(cache_error(
+                        message.unwrap_or_else(|| "cache folder is unwritable".to_string()),
+                    ));
+                }
+            }
+        }
+
+        if imported_count > 0 {
+            let _ = self.evict_to_budget_sync(root_dir, &entries_dir, None, now_ms)?;
+            let _ = self.flush_index_to_disk(root_dir);
+        }
+
+        Ok(LegacyCacheMigrateResult {
+            imported_count,
+            skipped_count,
+        })
+    }
+
+    fn delete_legacy_sync(legacy_root: &Path) -> Result<bool, CommandError> {
+        let meta = match fs::symlink_metadata(legacy_root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(cache_error(format!(
+                    "legacy cache inspection failed: {error}"
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(cache_error(
+                "legacy cache directory is a symlink and cannot be removed safely",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(cache_error("legacy cache path is not a directory"));
+        }
+        fs::remove_dir_all(legacy_root)
+            .map_err(|error| cache_error(format!("legacy cache delete failed: {error}")))?;
+        Ok(true)
     }
 }
 
@@ -1127,6 +1628,37 @@ pub async fn cache_clear(
     let root_dir = cache_root(&app)?;
     let store = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || store.clear_all_sync(&root_dir))
+        .await
+        .map_err(|error| cache_error(format!("cache task failed: {error}")))?
+}
+
+#[tauri::command]
+pub async fn cache_legacy_status(app: AppHandle) -> Result<LegacyCacheStatus, CommandError> {
+    let legacy_root = legacy_cache_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || CacheState::legacy_status_sync(&legacy_root))
+        .await
+        .map_err(|error| cache_error(format!("cache task failed: {error}")))?
+}
+
+#[tauri::command]
+pub async fn cache_migrate_legacy(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<CacheState>>,
+) -> Result<LegacyCacheMigrateResult, CommandError> {
+    let root_dir = cache_root(&app)?;
+    let legacy_root = legacy_cache_root(&app)?;
+    let store = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        store.migrate_legacy_sync(&root_dir, &legacy_root, unix_millis())
+    })
+    .await
+    .map_err(|error| cache_error(format!("cache task failed: {error}")))?
+}
+
+#[tauri::command]
+pub async fn cache_delete_legacy(app: AppHandle) -> Result<bool, CommandError> {
+    let legacy_root = legacy_cache_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || CacheState::delete_legacy_sync(&legacy_root))
         .await
         .map_err(|error| cache_error(format!("cache task failed: {error}")))?
 }
@@ -1645,6 +2177,277 @@ mod tests {
         let mut reset_perms = fs::metadata(&ro_path).unwrap().permissions();
         reset_perms.set_readonly(false);
         let _ = fs::set_permissions(&ro_path, reset_perms);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_status_is_read_only_and_reports_entries() {
+        let base = temp_root("legacy-status");
+        let legacy_root = base.join("data-cache-v1");
+        let missing = CacheState::legacy_status_sync(&legacy_root).unwrap();
+        assert_eq!(
+            missing,
+            LegacyCacheStatus {
+                exists: false,
+                used_bytes: 0,
+                entry_count: 0,
+            }
+        );
+        assert!(
+            !legacy_root.exists(),
+            "legacy_status_sync must not create data-cache-v1 when missing"
+        );
+
+        let legacy_entries = legacy_root.join("entries");
+        fs::create_dir_all(&legacy_entries).unwrap();
+        let entry_file = entry_path(&legacy_entries, "lyrics:synced:v3:abc");
+        let entry_bytes = br#"{"key":"lyrics:synced:v3:abc","value":"{}"}"#;
+        fs::write(&entry_file, entry_bytes).unwrap();
+        fs::write(legacy_entries.join("ignore.tmp"), b"leftover").unwrap();
+
+        let status = CacheState::legacy_status_sync(&legacy_root).unwrap();
+        assert_eq!(
+            status,
+            LegacyCacheStatus {
+                exists: true,
+                used_bytes: entry_bytes.len() as u64,
+                entry_count: 1,
+            }
+        );
+        assert!(
+            legacy_entries.join("ignore.tmp").exists(),
+            "legacy_status_sync must never delete or modify files in data-cache-v1"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_migrate_imports_only_public_entries_non_destructively_and_delete_is_isolated() {
+        let base = temp_root("legacy-migrate");
+        let v1_root = base.join("data-cache-v1");
+        let v1_entries = v1_root.join("entries");
+        let v2_root = base.join("data-cache-v2");
+        fs::create_dir_all(&v1_entries).unwrap();
+
+        let write_v1 = |key: &str, value: &str| {
+            let path = entry_path(&v1_entries, key);
+            let payload = serde_json::json!({ "key": key, "value": value }).to_string();
+            fs::write(path, payload).unwrap();
+        };
+
+        // Reusable public entries
+        write_v1("lyrics:synced:v3:song1", r#"{"lines":["hi"]}"#);
+        write_v1("translate:en:song1", r#"{"lines":["hello"]}"#);
+        write_v1("youtube-music:track:v1:song1", r#"{"id":"song1"}"#);
+        write_v1("youtube-music:track:v1:existing", r#"{"id":"old"}"#);
+        // Unscoped private/account entries that must be skipped
+        write_v1("youtube-music:library:v11", r#"{"playlists":[]}"#);
+        write_v1("youtube-music:playlist-tracks:v6:LM", r#"[]"#);
+        write_v1("youtube-music:search:v1:secret", r#"[]"#);
+        write_v1("youtube-music:browse:v1:home", r#"[]"#);
+        // Corrupt JSON entry
+        fs::write(v1_entries.join("corrupt.json"), b"{bad-json").unwrap();
+
+        let store = CacheState::default();
+        // Pre-populate v2 with a newer track entry and disable "translation" category.
+        store
+            .set_entry_sync(
+                &v2_root,
+                "youtube-music:track:v1:existing".into(),
+                r#"{"id":"newer-v2"}"#.into(),
+                None,
+                None,
+                5_000,
+            )
+            .unwrap();
+        store
+            .set_disabled_categories_sync(&v2_root, vec!["translation".into()])
+            .unwrap();
+
+        let result = store.migrate_legacy_sync(&v2_root, &v1_root, 10_000).unwrap();
+        assert_eq!(result.imported_count, 2, "only lyrics and new track imported");
+        assert_eq!(
+            result.skipped_count, 7,
+            "disabled translation + existing v2 + 4 unscoped + 1 corrupt skipped"
+        );
+
+        // Public entries present in v2, newer v2 entry preserved, unscoped entries absent.
+        let (lyrics_meta, _) = store
+            .get_entry_meta_sync(&v2_root, "lyrics:synced:v3:song1", 10_100, false)
+            .unwrap()
+            .expect("lyrics imported");
+        assert_eq!(lyrics_meta.category, "lyrics");
+        assert_eq!(lyrics_meta.value, r#"{"lines":["hi"]}"#);
+
+        let (existing_meta, _) = store
+            .get_entry_meta_sync(&v2_root, "youtube-music:track:v1:existing", 10_100, false)
+            .unwrap()
+            .expect("existing v2 preserved");
+        assert_eq!(existing_meta.value, r#"{"id":"newer-v2"}"#);
+
+        assert!(store
+            .get_entry_meta_sync(&v2_root, "youtube-music:library:v11", 10_100, false)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_entry_meta_sync(&v2_root, "translate:en:song1", 10_100, false)
+            .unwrap()
+            .is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let imported_path = entry_path(&v2_root.join("entries"), "lyrics:synced:v3:song1");
+            let mode = fs::metadata(&imported_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "migrated entry must enforce 0o600 on Unix");
+        }
+
+        // Migration is non-destructive and idempotent on repeat runs.
+        assert_eq!(CacheState::legacy_status_sync(&v1_root).unwrap().entry_count, 9);
+        let repeat = store.migrate_legacy_sync(&v2_root, &v1_root, 10_200).unwrap();
+        assert_eq!(repeat.imported_count, 0);
+        assert_eq!(repeat.skipped_count, 9);
+
+        // Independent delete removes data-cache-v1 while keeping data-cache-v2 intact.
+        assert!(CacheState::delete_legacy_sync(&v1_root).unwrap());
+        assert!(!v1_root.exists());
+        assert!(!CacheState::delete_legacy_sync(&v1_root).unwrap());
+        assert_eq!(store.stats_sync(&v2_root).unwrap().entry_count, 3);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_migrate_recovers_corrupt_v2_entry_when_v1_copy_is_valid() {
+        let base = temp_root("legacy-recover-corrupt-v2");
+        let v1_root = base.join("data-cache-v1");
+        let v1_entries = v1_root.join("entries");
+        let v2_root = base.join("data-cache-v2");
+        fs::create_dir_all(&v1_entries).unwrap();
+
+        let key = "youtube-music:track:v1:recover";
+        let valid_payload = r#"{"id":"recover","title":"Recovered"}"#;
+        fs::write(
+            entry_path(&v1_entries, key),
+            serde_json::json!({ "key": key, "value": valid_payload }).to_string(),
+        )
+        .unwrap();
+
+        let store = CacheState::default();
+        store
+            .set_entry_sync(&v2_root, key.into(), r#"{"id":"old"}"#.into(), None, None, 1_000)
+            .unwrap();
+        // Corrupt the v2 entry file on disk while it remains indexed.
+        fs::write(entry_path(&v2_root.join("entries"), key), b"{corrupt-v2").unwrap();
+
+        let result = store.migrate_legacy_sync(&v2_root, &v1_root, 2_000).unwrap();
+        assert_eq!(result.imported_count, 1, "corrupt v2 file must be recovered from v1");
+        assert_eq!(result.skipped_count, 0);
+
+        let (meta, _) = store
+            .get_entry_meta_sync(&v2_root, key, 2_100, false)
+            .unwrap()
+            .expect("recovered v2 entry must be readable");
+        assert_eq!(meta.value, valid_payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_retry_token_aborts_stale_retry_after_concurrent_key_mutation() {
+        let root = temp_root("retry-fence");
+        let store = CacheState::default();
+        let key = "youtube-music:track:v1:race";
+
+        // 1. Concurrent write for the same key invalidates the pending retry token.
+        let retry_write = store
+            .with_inner(root.clone(), |inner| inner.register_pending_retry(key))
+            .unwrap();
+        store
+            .set_entry_sync(&root, key.into(), r#"{"v":2}"#.into(), None, None, 200)
+            .unwrap();
+        let still_valid_after_write = store
+            .with_inner(root.clone(), |inner| inner.take_pending_retry(key, retry_write))
+            .unwrap();
+        assert!(
+            !still_valid_after_write,
+            "concurrent write to same key must fence disk-full retry"
+        );
+
+        // 2. Concurrent write + remove (None -> Some -> None) also invalidates the retry token.
+        let retry_remove = store
+            .with_inner(root.clone(), |inner| inner.register_pending_retry(key))
+            .unwrap();
+        assert!(store.remove_entry_sync(&root, key).unwrap());
+        let still_valid_after_remove = store
+            .with_inner(root.clone(), |inner| inner.take_pending_retry(key, retry_remove))
+            .unwrap();
+        assert!(
+            !still_valid_after_remove,
+            "concurrent delete of same key must fence disk-full retry"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_delete_keeps_index_consistent_and_unindexed_files_are_not_readable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("failed-delete");
+        let store = CacheState::default();
+        let entries_dir = root.join("entries");
+        let k1 = "acct:a:youtube-music:search:v1:one";
+        let k2 = "acct:a:youtube-music:search:v1:two";
+
+        store
+            .set_entry_sync(&root, k1.into(), r#"["one"]"#.into(), None, None, 100)
+            .unwrap();
+        store
+            .set_entry_sync(&root, k2.into(), r#"["two"]"#.into(), None, None, 100)
+            .unwrap();
+
+        // An unindexed orphan file on disk must never be served by get_entry_meta_sync.
+        let orphan_key = "youtube-music:track:v1:orphan";
+        let orphan_entry = CacheEntry::new(orphan_key.into(), "{}".into(), None, 100, None);
+        write_entry_atomic(&entry_path(&entries_dir, orphan_key), &orphan_entry).unwrap();
+        assert!(
+            store
+                .get_entry_meta_sync(&root, orphan_key, 200, false)
+                .unwrap()
+                .is_none(),
+            "unindexed entry files must not be served"
+        );
+        let _ = fs::remove_file(entry_path(&entries_dir, orphan_key));
+
+        fs::set_permissions(&entries_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let delete_blocked = fs::remove_file(entry_path(&entries_dir, k1)).is_err();
+        if delete_blocked {
+            assert!(store.remove_entry_sync(&root, k1).is_err());
+            assert_eq!(
+                store.stats_sync(&root).unwrap().entry_count,
+                2,
+                "failed remove_entry_sync must keep record in index"
+            );
+            assert!(store
+                .invalidate_prefix_sync(&root, "acct:a:youtube-music:search:")
+                .is_err());
+            assert_eq!(
+                store.stats_sync(&root).unwrap().entry_count,
+                2,
+                "failed invalidate_prefix_sync must keep undeleted records in index"
+            );
+            assert!(store.clear_category_sync(&root, "search").is_err());
+            assert_eq!(
+                store.stats_sync(&root).unwrap().entry_count,
+                2,
+                "failed clear_category_sync must keep undeleted records in index"
+            );
+        }
+
+        fs::set_permissions(&entries_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }

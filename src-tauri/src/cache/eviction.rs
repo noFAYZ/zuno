@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
 
 use super::index::{CacheIndex, IndexRecord};
 
@@ -67,17 +66,20 @@ pub fn plan_eviction(index: &CacheIndex, max_bytes: u64, now_ms: u64) -> Vec<Evi
     targets
 }
 
-/// Removes entry files on disk. Callers MUST hold each target key's stripe lock and have
-/// already revalidated `write_seq` and removed the record from `CacheIndex`.
-pub fn delete_paths_under_stripe(paths: &[PathBuf]) {
-    for path in paths {
-        let _ = fs::remove_file(path);
+/// Removes a single entry file on disk, treating `NotFound` as already deleted.
+/// Callers MUST hold the target key's stripe lock and only drop the `CacheIndex` record
+/// after this succeeds so failed deletes never leave readable/re-indexable files behind.
+pub fn try_delete_path_under_stripe(path: &std::path::Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::*;
     use crate::cache::entry::{entry_path, write_entry_atomic, CacheEntry};
@@ -123,7 +125,9 @@ mod tests {
                 paths.push(entry_path(entries_dir, &target.key));
             }
         }
-        delete_paths_under_stripe(&paths);
+        for path in &paths {
+            let _ = try_delete_path_under_stripe(path);
+        }
     }
 
     #[test]
