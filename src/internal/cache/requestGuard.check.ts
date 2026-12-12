@@ -211,6 +211,45 @@ async function main() {
   timerCb!();
   await longFg;
   equal(longFgRan, true, "task dispatches once full deadline elapses");
+
+  // Rate-limit subscriber notifications fire on recordRateLimit, recordSuccess, and on natural
+  // cooldown expiry even when no requests are queued.
+  let notifications = 0;
+  const unsub = guard.subscribeRateLimit(() => {
+    notifications += 1;
+  });
+  guard.recordRateLimit(2_000);
+  equal(notifications, 1, "notifies listener when cooldown starts");
+  fakeNow += 5_000;
+  guard.recordSuccess();
+  equal(notifications, 2, "notifies listener when cooldown clears");
+  unsub();
+
+  let unqueuedNow = 100_000;
+  let unqueuedCb: (() => void) | null = null;
+  const unqueuedDelays: number[] = [];
+  const listenerOnlyGuard = new RequestGuard({
+    now: () => unqueuedNow,
+    setTimer(cb, delayMs) {
+      unqueuedDelays.push(delayMs);
+      unqueuedCb = cb;
+      return unqueuedDelays.length;
+    },
+    clearTimer() {
+      unqueuedCb = null;
+    },
+  });
+  let expiryCount = 0;
+  const unsubListenerOnly = listenerOnlyGuard.subscribeRateLimit(() => {
+    expiryCount += 1;
+  });
+  listenerOnlyGuard.recordRateLimit(5_000);
+  equal(unqueuedDelays.length, 1, "schedules expiry timer for listener even with empty queue");
+  equal(expiryCount, 1, "notifies listener on cooldown start");
+  unqueuedNow += 5_000;
+  unqueuedCb!();
+  equal(expiryCount, 2, "notifies listener when cooldown expires with empty queue");
+  unsubListenerOnly();
 }
 
 await main();

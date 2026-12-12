@@ -7,9 +7,11 @@ import {
   getCachePolicy,
   inferCacheCategory,
   invalidateCachePrefix,
+  RateLimitCooldownError,
   youtubeRequestGuard,
 } from "../../internal/cache";
 import { isOnline } from "../../internal/connectivity";
+import type { DataSourceFreshnessInfo } from "../DataSource";
 
 const CACHE_MIGRATION_SETTING_KEY = "cache-schema-migrated-v2";
 
@@ -94,6 +96,7 @@ export interface PolicyCachedFetchOptions<T> {
   fetchFresh: () => Promise<T>;
   onUpdate?: (value: T) => void;
   onBackgroundError?: (error: unknown) => void;
+  onFreshness?: (info: DataSourceFreshnessInfo) => void;
   allowFallbackOnFailure?: boolean | (() => boolean);
   store?: CacheStore;
 }
@@ -126,6 +129,11 @@ export async function fetchWithCachePolicy<T>(
 
   if (!forceRefresh && cachedValue !== null) {
     if (entry.status === "fresh") {
+      options.onFreshness?.({
+        state: "fresh",
+        updatedAtMs: entry.updatedAtMs,
+        fromCache: true,
+      });
       return cachedValue;
     }
 
@@ -137,8 +145,15 @@ export async function fetchWithCachePolicy<T>(
 
       if (canRevalidate) {
         const startEpoch = store.getKeyEpoch(options.cacheKey, category);
+        let started = false;
+        options.onFreshness?.({
+          state: "refreshing",
+          updatedAtMs: entry.updatedAtMs,
+          fromCache: true,
+        });
         void youtubeRequestGuard
           .runBackgroundRefresh(`swr:${options.cacheKey}`, async () => {
+            started = true;
             const fresh = await options.fetchFresh();
             if (!store.isKeyEpochCurrent(options.cacheKey, startEpoch, category)) {
               return fresh;
@@ -150,17 +165,52 @@ export async function fetchWithCachePolicy<T>(
               });
             }
             if (store.isKeyEpochCurrent(options.cacheKey, startEpoch, category)) {
+              options.onFreshness?.({
+                state: "fresh",
+                updatedAtMs: Date.now(),
+                fromCache: false,
+              });
               options.onUpdate?.(fresh);
             }
             return fresh;
           })
+          .then(() => {
+            if (!started) {
+              options.onFreshness?.({
+                state: isOnline() ? "stale" : "offline-fallback",
+                updatedAtMs: entry.updatedAtMs,
+                fromCache: true,
+              });
+            }
+          })
           .catch((error) => {
+            options.onFreshness?.({
+              state: isOnline() ? "stale" : "offline-fallback",
+              updatedAtMs: entry.updatedAtMs,
+              fromCache: true,
+            });
             options.onBackgroundError?.(error);
           });
+      } else {
+        options.onFreshness?.({
+          state: isOnline() ? "stale" : "offline-fallback",
+          updatedAtMs: entry.updatedAtMs,
+          fromCache: true,
+        });
       }
 
       return cachedValue;
     }
+  }
+
+  // `forceRefresh` never bypasses the 429/503 circuit breaker for YouTube endpoints.
+  if (
+    forceRefresh
+    && category !== "lyrics"
+    && category !== "translation"
+    && youtubeRequestGuard.isRateLimited()
+  ) {
+    throw new RateLimitCooldownError(youtubeRequestGuard.getRateLimitRemainingMs());
   }
 
   // Retention-expired, miss, or explicit forceRefresh -> run foreground deduplicated fetch.
@@ -176,6 +226,11 @@ export async function fetchWithCachePolicy<T>(
         expectedEpoch: startEpoch,
       });
     }
+    options.onFreshness?.({
+      state: "fresh",
+      updatedAtMs: Date.now(),
+      fromCache: false,
+    });
     return fresh;
   } catch (error) {
     // Best-effort offline / error fallback if a retained payload is still usable.
@@ -192,6 +247,15 @@ export async function fetchWithCachePolicy<T>(
         policy,
       );
       if (status !== "miss") {
+        options.onFreshness?.({
+          state: !isOnline()
+            ? "offline-fallback"
+            : entry.retentionExpired
+              ? "expired-fallback"
+              : "stale",
+          updatedAtMs: entry.updatedAtMs,
+          fromCache: true,
+        });
         return cachedValue;
       }
     }

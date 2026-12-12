@@ -4,7 +4,17 @@
 export {};
 
 import type { Innertube } from "youtubei.js";
-import type { LibrarySnapshot, Playlist, Track } from "../types";
+import type {
+  Album,
+  ArtistPage,
+  BrowsePage,
+  BrowseTarget,
+  LibrarySnapshot,
+  Lyrics,
+  Playlist,
+  Track,
+} from "../types";
+import type { DataSourceFreshnessInfo } from "../DataSource";
 import {
   type CacheBackend,
   type CacheEntryMeta,
@@ -14,7 +24,9 @@ import {
   type CategoryCacheStats,
   type CacheInvalidationEvent,
   clearCacheInvalidationListeners,
+  RateLimitCooldownError,
   subscribeCacheInvalidation,
+  youtubeRequestGuard,
 } from "../../internal/cache";
 import { setOnline } from "../../internal/connectivity";
 import {
@@ -218,6 +230,10 @@ class TestableDataSource extends YouTubeMusicDataSource {
     snapshot: LibrarySnapshot;
     playlistsComplete?: boolean;
   }>;
+  private readonly fetchAlbumTracksFreshImpl?: (album: Album) => Promise<Track[]>;
+  private readonly fetchArtistFreshImpl?: (artistId: string) => Promise<ArtistPage>;
+  private readonly fetchBrowsePageFreshImpl?: (target: BrowseTarget) => Promise<BrowsePage>;
+  private readonly fetchSyncedLyricsImpl?: (track: Track) => Promise<Lyrics>;
 
   constructor(
     store: CacheStore,
@@ -228,6 +244,10 @@ class TestableDataSource extends YouTubeMusicDataSource {
         snapshot: LibrarySnapshot;
         playlistsComplete?: boolean;
       }>;
+      fetchAlbumTracksFresh?: (album: Album) => Promise<Track[]>;
+      fetchArtistFresh?: (artistId: string) => Promise<ArtistPage>;
+      fetchBrowsePageFresh?: (target: BrowseTarget) => Promise<BrowsePage>;
+      fetchSyncedLyrics?: (track: Track) => Promise<Lyrics>;
     } = {},
   ) {
     super({
@@ -237,6 +257,10 @@ class TestableDataSource extends YouTubeMusicDataSource {
     this.getPlaylistImpl = getPlaylistImpl;
     this.actionsExecuteImpl = options.actionsExecute;
     this.fetchLibraryFreshImpl = options.fetchLibraryFresh;
+    this.fetchAlbumTracksFreshImpl = options.fetchAlbumTracksFresh;
+    this.fetchArtistFreshImpl = options.fetchArtistFresh;
+    this.fetchBrowsePageFreshImpl = options.fetchBrowsePageFresh;
+    this.fetchSyncedLyricsImpl = options.fetchSyncedLyrics;
   }
 
   protected override async ensureAccountContext(): Promise<void> {}
@@ -275,6 +299,26 @@ class TestableDataSource extends YouTubeMusicDataSource {
       return snapshot;
     }
     return super.fetchLibraryFresh(expectedAccountEpoch, expectedSlotId);
+  }
+
+  protected override async fetchAlbumTracksFresh(album: Album): Promise<Track[]> {
+    if (this.fetchAlbumTracksFreshImpl) return this.fetchAlbumTracksFreshImpl(album);
+    return super.fetchAlbumTracksFresh(album);
+  }
+
+  protected override async fetchArtistFresh(artistId: string): Promise<ArtistPage> {
+    if (this.fetchArtistFreshImpl) return this.fetchArtistFreshImpl(artistId);
+    return super.fetchArtistFresh(artistId);
+  }
+
+  protected override async fetchBrowsePageFresh(surface: BrowseTarget): Promise<BrowsePage> {
+    if (this.fetchBrowsePageFreshImpl) return this.fetchBrowsePageFreshImpl(surface);
+    return super.fetchBrowsePageFresh(surface);
+  }
+
+  protected override async fetchSyncedLyrics(track: Track): Promise<Lyrics> {
+    if (this.fetchSyncedLyricsImpl) return this.fetchSyncedLyricsImpl(track);
+    return super.fetchSyncedLyrics(track);
   }
 
   async callLoadLibrarySectionResult(
@@ -547,7 +591,7 @@ const makeTrack = (id: string, playlistItemId?: string): Track => ({
     store,
     async (id) => (id === emptyPl.id ? emptyFactory() : buildMockPages([["vid00000101"]])()),
     {
-      actionsExecute: async () => ({}),
+      actionsExecute: async () => ({ header: { type: "MusicDetailHeader" } }),
     },
   );
   ds.setAccountState("slotA", 0);
@@ -1091,6 +1135,217 @@ const makeTrack = (id: string, playlistItemId?: string): Track => ({
     false,
     "complete playlist listing clears membership for confirmed deletion",
   );
+}
+
+// 11. Per-view forceRefresh plumbing, freshness metadata & 429 circuit-breaker enforcement.
+{
+  let now = 1_700_000_000_000;
+  const mem = createMemoryBackend(() => now);
+  const store = new CacheStore(mem.backend, () => now, { registerWithGlobalTrim: false });
+  store.setSyncProfile("balanced");
+
+  let playlistVersion = 1;
+  let albumVersion = 1;
+  let artistVersion = 1;
+  let browseVersion = 1;
+  let lyricsVersion = 1;
+
+  const album: Album = { id: "ALB_FORCE_1", title: "Album", artist: "Artist" };
+  const track: Track = { id: "TRK_FORCE_1", source: "youtube", title: "Song", artist: "Artist" };
+  const pl: Playlist = { id: "PL_FORCE_1", title: "Playlist", owner: "User" };
+
+  const viewDs = new TestableDataSource(
+    store,
+    async () =>
+      buildMockPages([[`vidForce${playlistVersion}01`, `vidForce${playlistVersion}02`]])(),
+    {
+      fetchAlbumTracksFresh: async () => [makeTrack(`albForce${albumVersion}01`)],
+      fetchArtistFresh: async (id) => ({
+        artist: { id, name: `Artist v${artistVersion}` },
+        popularSongs: [makeTrack(`artForce${artistVersion}01`)],
+        allSongs: [makeTrack(`artForce${artistVersion}01`)],
+        releases: [],
+        playlists: [],
+      }),
+      fetchBrowsePageFresh: async () => ({
+        title: `Browse v${browseVersion}`,
+        shelves: [{ title: `Shelf v${browseVersion}`, tracks: [makeTrack("brForce0001")], albums: [], playlists: [], artists: [], links: [] }],
+      }),
+      fetchSyncedLyrics: async () => ({
+        timing: "synced",
+        lines: [{ timeSec: 1, startTimeSec: 1, text: `Line v${lyricsVersion}` }],
+        sourceId: "lrclib-exact",
+        sourceLabel: "LRCLIB",
+      }),
+    },
+  );
+  viewDs.setAccountState("slotA", 0);
+
+  const playlistFreshness: DataSourceFreshnessInfo[] = [];
+  const p1 = await viewDs.getPlaylistTrackPage(pl, undefined, undefined, {
+    onFreshness: (info) => playlistFreshness.push(info),
+  });
+  equal(p1.tracks[0].id, "vidForce101", "initial playlist page loads v1");
+  equal(
+    playlistFreshness[playlistFreshness.length - 1]?.fromCache,
+    false,
+    "initial playlist load reports network origin",
+  );
+
+  // Inside freshMs, normal call reads cache without calling fetch; forceRefresh fetches v2.
+  playlistVersion = 2;
+  const pCached = await viewDs.getPlaylistTrackPage(pl, undefined, undefined, {
+    onFreshness: (info) => playlistFreshness.push(info),
+  });
+  equal(pCached.tracks[0].id, "vidForce101", "cached playlist stays v1 inside freshMs");
+  equal(
+    playlistFreshness[playlistFreshness.length - 1]?.fromCache,
+    true,
+    "cached playlist reports fromCache=true",
+  );
+
+  const pForced = await viewDs.getPlaylistTrackPage(pl, undefined, undefined, {
+    forceRefresh: true,
+    onFreshness: (info) => playlistFreshness.push(info),
+  });
+  equal(pForced.tracks[0].id, "vidForce201", "forceRefresh playlist bypasses fresh cache for v2");
+  equal(
+    playlistFreshness[playlistFreshness.length - 1]?.fromCache,
+    false,
+    "forceRefresh reports fresh network origin",
+  );
+
+  // Album, Artist, Browse, Lyrics forceRefresh plumbing.
+  const alb1 = await viewDs.getAlbumTracks(album);
+  equal(alb1[0].id, "albForce101", "initial album loads v1");
+  albumVersion = 2;
+  equal((await viewDs.getAlbumTracks(album))[0].id, "albForce101", "album serves v1 from cache");
+  const albumFreshness: DataSourceFreshnessInfo[] = [];
+  const alb2 = await viewDs.getAlbumTracks(album, undefined, {
+    forceRefresh: true,
+    onFreshness: (info) => albumFreshness.push(info),
+  });
+  equal(alb2[0].id, "albForce201", "forceRefresh album fetches v2");
+  equal(
+    albumFreshness[albumFreshness.length - 1]?.fromCache,
+    false,
+    "forceRefresh album reports network origin",
+  );
+
+  const art1 = await viewDs.getArtist("UC_FORCE");
+  equal(art1.artist.name, "Artist v1", "initial artist loads v1");
+  artistVersion = 2;
+  equal((await viewDs.getArtist("UC_FORCE")).artist.name, "Artist v1", "artist serves v1 from cache");
+  const art2 = await viewDs.getArtist("UC_FORCE", undefined, { forceRefresh: true });
+  equal(art2.artist.name, "Artist v2", "forceRefresh artist fetches v2");
+
+  const br1 = await viewDs.getBrowsePage("explore");
+  equal(br1.title, "Browse v1", "initial browse loads v1");
+  browseVersion = 2;
+  equal((await viewDs.getBrowsePage("explore")).title, "Browse v1", "browse serves v1 from cache");
+  const br2 = await viewDs.getBrowsePage("explore", { forceRefresh: true });
+  equal(br2.title, "Browse v2", "forceRefresh browse fetches v2");
+
+  const lyr1 = await viewDs.getLyrics(track);
+  equal(lyr1.lines[0].text, "Line v1", "initial lyrics loads v1");
+  lyricsVersion = 2;
+  equal((await viewDs.getLyrics(track)).lines[0].text, "Line v1", "lyrics serves v1 from cache");
+  const lyr2 = await viewDs.getLyrics(track, undefined, { forceRefresh: true });
+  equal(lyr2.lines[0].text, "Line v2", "forceRefresh lyrics fetches v2");
+
+  // Active 429 cooldown blocks YouTube forceRefresh while still allowing external lyrics refresh.
+  youtubeRequestGuard.reset();
+  youtubeRequestGuard.recordRateLimit(15_000);
+  let playlistCooldownThrown = false;
+  try {
+    await viewDs.getPlaylistTrackPage(pl, undefined, undefined, { forceRefresh: true });
+  } catch (error) {
+    playlistCooldownThrown = error instanceof RateLimitCooldownError && error.remainingMs > 0;
+  }
+  equal(playlistCooldownThrown, true, "forceRefresh playlist respects 429 cooldown without bypassing");
+
+  let albumCooldownThrown = false;
+  try {
+    await viewDs.getAlbumTracks(album, undefined, { forceRefresh: true });
+  } catch (error) {
+    albumCooldownThrown = error instanceof RateLimitCooldownError && error.remainingMs > 0;
+  }
+  equal(albumCooldownThrown, true, "forceRefresh album respects 429 cooldown without bypassing");
+
+  lyricsVersion = 3;
+  const lyr3 = await viewDs.getLyrics(track, undefined, { forceRefresh: true });
+  equal(lyr3.lines[0].text, "Line v3", "lyrics forceRefresh still succeeds during YouTube cooldown");
+  youtubeRequestGuard.reset();
+  now += 1;
+}
+
+// 12. Concurrent page-1 deduplication & transient 806-byte empty-stub cache protection.
+{
+  let now = 1_800_000_000_000;
+  const mem = createMemoryBackend(() => now);
+  const store = new CacheStore(mem.backend, () => now, { registerWithGlobalTrim: false });
+  const pl: Playlist = { id: "PL_STUB_SAFE", title: "Stub Safe", owner: "Zuno", kind: "playlist" };
+
+  let getPlaylistCalls = 0;
+  let browseCalls = 0;
+  let stubOnly = true;
+
+  const stubDs = new TestableDataSource(
+    store,
+    async () => {
+      getPlaylistCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (stubOnly) {
+        return buildMockPages([[]])();
+      }
+      return {
+        ...buildMockPages([["vidStubOK01", "vidStubOK02"]])(),
+        description: "Synced description",
+      } as never;
+    },
+    {
+      actionsExecute: async () => {
+        browseCalls += 1;
+        // Simulated 806-byte empty browse stub (no header/contents/shelf structure).
+        return { responseContext: { visitorData: "transient-stub" } };
+      },
+    },
+  );
+  stubDs.setAccountState("slotA", 0);
+
+  // Seed a retained disk snapshot, advance past retention TTL, then hit transient empty stubs.
+  const cacheKey = `${stubDs.getScopePrefix()}youtube-music:playlist-tracks:v7:${pl.id}`;
+  await store.setJson(cacheKey, [makeTrack("vidCached01")], { category: "playlist" });
+  rememberTrackInPlaylist(makeTrack("vidCached01"), pl);
+  now += 31 * 24 * 60 * 60 * 1000;
+
+  const stubFreshness: DataSourceFreshnessInfo[] = [];
+  const stubResult = await stubDs.getPlaylistTrackPage(pl, undefined, undefined, {
+    onFreshness: (info) => stubFreshness.push(info),
+  });
+  equal(browseCalls, 3, "empty retries perform 1 browse per attempt (3 total, not 6)");
+  equal(stubResult.tracks[0]?.id, "vidCached01", "transient empty stub falls back to retained cache");
+  equal(mem.entries.has(cacheKey), true, "transient empty stub NEVER clears cached snapshot");
+  equal(isTrackKnownInPlaylist(makeTrack("vidCached01"), pl), true, "transient empty stub preserves membership");
+  equal(
+    stubFreshness[stubFreshness.length - 1]?.state,
+    "expired-fallback",
+    "transient empty stub reports expired-fallback freshness",
+  );
+
+  // Concurrent getPlaylistTrackPage + getPlaylistDescription share a single network call.
+  stubOnly = false;
+  getPlaylistCalls = 0;
+  const freshPl: Playlist = { id: "PL_DEDUPE_1", title: "Dedupe", owner: "Zuno", kind: "playlist" };
+  const [pageA, pageB, desc] = await Promise.all([
+    stubDs.getPlaylistTrackPage(freshPl),
+    stubDs.getPlaylistTrackPage(freshPl),
+    stubDs.getPlaylistDescription(freshPl),
+  ]);
+  equal(getPlaylistCalls, 1, "concurrent page-1 playlist & description loads dedupe to 1 call");
+  equal(pageA.tracks.length, 2, "concurrent caller A receives full tracks");
+  equal(pageB.tracks.length, 2, "concurrent caller B receives full tracks");
+  equal(desc, "Synced description", "concurrent description reuses the same raw playlist response");
 }
 
 clearCacheInvalidationListeners();

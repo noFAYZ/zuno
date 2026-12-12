@@ -6,6 +6,8 @@ import { SpinnerSteps } from "@/components/motion/loader";
 import { TrackArtwork } from "./TrackArtwork";
 import { CoverButton } from "./CoverButton";
 import { setAmbientArtwork } from "../stores/ambientArtworkStore";
+import type { DataSourceFreshnessInfo } from "../../datasource/DataSource";
+import { FreshnessBadge, RefreshButton } from "./FreshnessControls";
 
 /**
  * "24 songs · 1 hr 32 min".
@@ -104,6 +106,15 @@ interface MediaHeaderProps {
     mode?: "in-order" | "repeat-all" | "repeat-one";
   };
   actionsDisabled?: boolean;
+  /** Manual refresh trigger & cache freshness status. Not gated by `actionsDisabled`. */
+  refresh?: {
+    onRefresh: () => void;
+    isRefreshing?: boolean;
+    freshness?: DataSourceFreshnessInfo | null;
+    disabled?: boolean;
+    label?: string;
+    showFreshnessBadge?: boolean;
+  };
   /** Extra controls beside play/shuffle, e.g. Subscribe. */
   actions?: ReactNode;
 }
@@ -138,6 +149,7 @@ export function MediaHeader({
   download,
   loop,
   actionsDisabled = false,
+  refresh,
   actions,
 }: MediaHeaderProps) {
   /* Destructured once, so the body below reads the same as it did when these were flat props
@@ -195,7 +207,14 @@ export function MediaHeader({
           {title}
         </h1>
         {subtitle ? <div className="text-sm text-foreground/80">{subtitle}</div> : null}
-        {meta ? <p className="text-xs text-muted-foreground">{meta}</p> : null}
+        {(meta || (refresh?.showFreshnessBadge !== false && refresh?.freshness)) ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            {meta ? <span>{meta}</span> : null}
+            {refresh?.showFreshnessBadge !== false && refresh?.freshness ? (
+              <FreshnessBadge freshness={refresh.freshness} />
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="mt-2 flex flex-wrap items-center gap-2">
           {playback ? (
@@ -336,6 +355,17 @@ export function MediaHeader({
               </Tooltip>
             );
           })() : null}
+
+          {refresh ? (
+            <RefreshButton
+              onRefresh={refresh.onRefresh}
+              isRefreshing={refresh.isRefreshing}
+              freshness={refresh.freshness}
+              disabled={refresh.disabled}
+              label={refresh.label}
+              variant="circle"
+            />
+          ) : null}
 
           {actions}
         </div>

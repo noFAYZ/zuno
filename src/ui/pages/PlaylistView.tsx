@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import { SpinnerSteps } from "@/components/motion/loader";
 import { ArrowDownIcon, ArrowUpIcon, CloseIcon, FolderAddIcon, SearchIcon } from "@/ui/icons";
+import type { DataSourceFreshnessInfo } from "../../datasource/DataSource";
 import type { Playlist, Track } from "../../datasource/types";
 import type { LibraryController } from "../../player/LibraryController";
 import type { PlayerControllerActions } from "../../player/playerStore";
@@ -26,6 +28,8 @@ import { shouldStartPageSearch } from "./pageSearchKeyboard";
 import { collectTrackPages } from "./collectTrackPages";
 import { isOnline, loadFailedMessage } from "../../internal/connectivity";
 import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import { useWindowFocusRevalidate } from "../components/FreshnessControls";
+import { formatRefreshErrorMessage } from "../components/freshnessFormat";
 import {
   canCommitScopedResult,
   normalizePlaylistScopeId,
@@ -269,6 +273,10 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
   const [nextPageKey, setNextPageKey] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [freshness, setFreshness] = useState<DataSourceFreshnessInfo | null>(null);
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const sort = usePlaylistSort();
   const sortDirection = usePlaylistSortDirection();
   const [playlistSearchQuery, setPlaylistSearchQuery] = useState("");
@@ -284,6 +292,8 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
   } | null>(null);
   const isLoadingMoreRef = useRef(false);
   const isCollectingAllRef = useRef(false);
+  const isPageZeroInFlightRef = useRef(false);
+  const manualRefreshSeqRef = useRef(0);
   const tracksRef = useRef<Track[]>([]);
   const pointerDragRef = useRef<{
     pointerId: number;
@@ -346,6 +356,9 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         || (event.scope.type === "playlist"
           && normalizePlaylistScopeId(event.scope.playlistId) === normalizedId)
       ) {
+        if (event.reason === "refresh" && isPageZeroInFlightRef.current) {
+          return;
+        }
         setInvalidationToken((token) => token + 1);
       }
     });
@@ -366,10 +379,13 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
     const isLocal = isLocalPlaylist(activePlaylist);
 
     if (isContextChange) {
+      manualRefreshSeqRef.current += 1;
       setPlaylistSearchQuery("");
       setIsLoadingMore(false);
       setLoadMoreError(null);
       setError(null);
+      setFreshness(null);
+      setIsManualRefreshing(false);
 
       if (!isLocal) {
         const resumed = playlistResumeMemoryStore.get(activePlaylist.id, requestScope);
@@ -377,6 +393,7 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
           setTracks(resumed.tracks);
           setHasMoreTracks(resumed.hasMore);
           setNextPageKey(resumed.nextPageKey);
+          setFreshness({ state: "fresh", updatedAtMs: null, fromCache: true });
           setIsLoading(false);
           return;
         }
@@ -392,6 +409,7 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
     const hadVisibleTracks = !isContextChange && tracksRef.current.length > 0;
     let showedPage = false;
     let appliedBackgroundUpdate = false;
+    isPageZeroInFlightRef.current = true;
     const showPage = (page: { tracks: Track[]; hasMore: boolean; nextPageKey?: string }) => {
       if (!active || !canCommitScopedResult(requestScope)) return;
       showedPage = true;
@@ -409,10 +427,21 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         }
       }
     };
-    void libraryController.getPlaylistTrackPage(activePlaylist, undefined, (page) => {
-      appliedBackgroundUpdate = true;
-      showPage(page);
-    })
+    void libraryController.getPlaylistTrackPage(
+      activePlaylist,
+      undefined,
+      (page) => {
+        appliedBackgroundUpdate = true;
+        showPage(page);
+      },
+      {
+        onFreshness: (info) => {
+          if (active && canCommitScopedResult(requestScope)) {
+            setFreshness(info);
+          }
+        },
+      },
+    )
       .then((page) => {
         if (!appliedBackgroundUpdate) showPage(page);
       })
@@ -436,10 +465,12 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         }
       })
       .finally(() => {
+        isPageZeroInFlightRef.current = false;
         if (active && canCommitScopedResult(requestScope)) setIsLoading(false);
       });
     return () => {
       active = false;
+      isPageZeroInFlightRef.current = false;
     };
   }, [accountScope, invalidationToken, libraryController, localFolderToken, playlistId, playlistKind]);
 
@@ -482,7 +513,18 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
     setLoadMoreError(null);
 
     try {
-      const page = await libraryController.getPlaylistTrackPage(playlist, nextPageKey);
+      const page = await libraryController.getPlaylistTrackPage(
+        playlist,
+        nextPageKey,
+        undefined,
+        {
+          onFreshness: (info) => {
+            if (playlistIdRef.current === loadingPlaylistId && canCommitScopedResult(requestScope)) {
+              setFreshness(info);
+            }
+          },
+        },
+      );
       if (playlistIdRef.current !== loadingPlaylistId || !canCommitScopedResult(requestScope)) {
         return;
       }
@@ -546,7 +588,17 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         hasMore: hasMoreTracks,
         nextPageKey,
         maxPages: MAX_COLLECT_PAGES,
-        fetchPage: (pageKey) => libraryController.getPlaylistTrackPage(playlist, pageKey),
+        fetchPage: (pageKey) =>
+          libraryController.getPlaylistTrackPage(playlist, pageKey, undefined, {
+            onFreshness: (info) => {
+              if (
+                playlistIdRef.current === loadingPlaylistId
+                && canCommitScopedResult(requestScope)
+              ) {
+                setFreshness(info);
+              }
+            },
+          }),
         isStale: () =>
           playlistIdRef.current !== loadingPlaylistId || !canCommitScopedResult(requestScope),
         // Written through on every page so the list fills in as it loads, and the work already
@@ -758,6 +810,135 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
     };
   }, [canReorderTracks, libraryController, playlist]);
 
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  }, []);
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
+  const handleManualRefresh = useCallback(async () => {
+    const activePlaylist = playlistRef.current;
+    if (!activePlaylist || isLocalPlaylist(activePlaylist) || isManualRefreshing) return;
+
+    const targetId = activePlaylist.id;
+    const requestScope = accountScope;
+    const refreshSeq = ++manualRefreshSeqRef.current;
+    const hadVisibleTracks = tracksRef.current.length > 0;
+    const isRefreshCurrent = () =>
+      manualRefreshSeqRef.current === refreshSeq
+      && playlistIdRef.current === targetId
+      && canCommitScopedResult(requestScope);
+    isPageZeroInFlightRef.current = true;
+    setIsManualRefreshing(true);
+
+    try {
+      if (hadVisibleTracks) {
+        // Keep the existing playlist visible while paging all continuations, then swap atomically.
+        const allTracks = await libraryController.getPlaylistTracks(
+          activePlaylist,
+          undefined,
+          {
+            forceRefresh: true,
+            onFreshness: (info) => {
+              if (isRefreshCurrent()) {
+                setFreshness(info);
+              }
+            },
+          },
+        );
+        if (!isRefreshCurrent()) return;
+        setTracks(allTracks);
+        setHasMoreTracks(false);
+        setNextPageKey(undefined);
+        setError(null);
+        setLoadMoreError(null);
+        setIsLoading(false);
+        playlistResumeMemoryStore.delete(targetId, requestScope);
+      } else {
+        const page = await libraryController.getPlaylistTrackPage(
+          activePlaylist,
+          undefined,
+          undefined,
+          {
+            forceRefresh: true,
+            onFreshness: (info) => {
+              if (isRefreshCurrent()) {
+                setFreshness(info);
+              }
+            },
+          },
+        );
+        if (!isRefreshCurrent()) return;
+        setTracks(page.tracks);
+        setHasMoreTracks(page.hasMore);
+        setNextPageKey(page.nextPageKey);
+        setError(null);
+        setLoadMoreError(null);
+        setIsLoading(false);
+        if (page.hasMore && page.nextPageKey && page.tracks.length > 0) {
+          playlistResumeMemoryStore.setIfScopeCurrent(targetId, requestScope, page);
+        } else {
+          playlistResumeMemoryStore.delete(targetId, requestScope);
+        }
+      }
+    } catch (refreshError) {
+      if (!isRefreshCurrent()) return;
+      if (isOnline() && isPlaylistUnavailableError(refreshError)) {
+        setTracks([]);
+        setHasMoreTracks(false);
+        setNextPageKey(undefined);
+        setError("Playlist no longer available");
+        return;
+      }
+      const message = formatRefreshErrorMessage(refreshError, "Unable to refresh this playlist.");
+      if (hadVisibleTracks) {
+        showToast(message);
+      } else {
+        setError(message);
+      }
+    } finally {
+      isPageZeroInFlightRef.current = false;
+      if (isRefreshCurrent()) {
+        setIsManualRefreshing(false);
+      }
+    }
+  }, [accountScope, isManualRefreshing, libraryController, showToast]);
+
+  useWindowFocusRevalidate({
+    category: isLikedPlaylist ? "liked-songs" : "playlist",
+    enabled: Boolean(playlistId && !isLocalPlaylistView && !isLoading && !error && !hasMoreTracks),
+    isBusy: isLoading || isManualRefreshing || isLoadingMore || isCollectingAll,
+    onRevalidate: () => {
+      const activePlaylist = playlistRef.current;
+      if (!activePlaylist) return;
+      const targetId = activePlaylist.id;
+      const requestScope = accountScope;
+      void libraryController.getPlaylistTrackPage(
+        activePlaylist,
+        undefined,
+        (updated) => {
+          if (playlistIdRef.current !== targetId || !canCommitScopedResult(requestScope)) return;
+          setTracks(updated.tracks);
+          setHasMoreTracks(updated.hasMore);
+          setNextPageKey(updated.nextPageKey);
+        },
+        {
+          onFreshness: (info) => {
+            if (playlistIdRef.current === targetId && canCommitScopedResult(requestScope)) {
+              setFreshness(info);
+            }
+          },
+        },
+      ).catch(() => {
+        // Focus revalidation is best-effort and never replaces visible cached tracks.
+      });
+    },
+  });
+
   // Every hook runs before the early return: a hook after it changes the hook count between renders.
   const trackIds = useMemo(() => new Set(tracks.map((track) => track.id)), [tracks]);
   const selection = useTrackSelection(visibleTracks);
@@ -893,6 +1074,15 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
             }
             : {})}
           actionsDisabled={isLoading || Boolean(error) || tracks.length === 0}
+          refresh={!isLocalPlaylistView
+            ? {
+                onRefresh: () => void handleManualRefresh(),
+                isRefreshing: isManualRefreshing,
+                freshness,
+                label: "Refresh playlist",
+                showFreshnessBadge: true,
+              }
+            : undefined}
           playback={{
             onToggle: () => void togglePlayCollection(),
             isPlaying: isCurrentCollection && isPlaying,
@@ -1135,6 +1325,15 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
         }}
       />
 
+      {toast && createPortal(
+        <div
+          className="fixed bottom-28 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover/95 px-4 py-2 text-sm text-foreground shadow-2xl backdrop-blur"
+          role="status"
+        >
+          <span>{toast}</span>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

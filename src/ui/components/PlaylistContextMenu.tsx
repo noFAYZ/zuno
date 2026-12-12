@@ -9,9 +9,11 @@ import {
 } from "react";
 import { cn } from "@/lib/utils";
 import { Loader } from "@/components/motion/loader";
-import { BookmarkActiveIcon, BookmarkIcon, CheckIcon, CopyIcon, DownloadIcon, EyeClosedIcon, EyeIcon, ImageIcon, PencilIcon, PinIcon, TrashIcon } from "@/ui/icons";
+import { BookmarkActiveIcon, BookmarkIcon, CheckIcon, CopyIcon, DownloadIcon, EyeClosedIcon, EyeIcon, ImageIcon, PencilIcon, PinIcon, RefreshIcon, TrashIcon } from "@/ui/icons";
 import type { Album, Playlist } from "../../datasource/types";
 import type { LibraryController } from "../../player/LibraryController";
+import { emitCacheInvalidation } from "../../internal/cache";
+import { formatRefreshErrorMessage } from "./freshnessFormat";
 import { isLocalPlaylist, LOCAL_IMAGE_PREFIX, setLocalPlaylistArtwork } from "../../player/localPlaylists";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { forgetArtworkSource } from "../../internal/artworkCache";
@@ -271,6 +273,24 @@ export function PlaylistContextMenuProvider({
     }
   };
 
+  const refreshSelectedPlaylist = async () => {
+    if (!playlist || isSaving || isLocalPlaylist(playlist)) return;
+    const target = playlist;
+    setPosition(null);
+    setIsSaving(true);
+    showPersistentToast("Refreshing playlist...");
+
+    try {
+      await libraryController.getPlaylistTracks(target, undefined, { forceRefresh: true });
+      emitCacheInvalidation({ type: "playlist", playlistId: target.id }, "refresh");
+      showToast("Playlist refreshed");
+    } catch (error) {
+      showToast(formatRefreshErrorMessage(error, "Unable to refresh this playlist."));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   /*
    * The cache is keyed by the `local-image:` URL, which does not change when the file behind
    * it does — so a cover picked twice would keep painting the first one without this.
@@ -468,6 +488,17 @@ export function PlaylistContextMenuProvider({
               <span>Use default image</span>
             </button>
           )}
+          {playlist && !isLocalPlaylistMenu && (
+            <button
+              type="button"
+              role="menuitem"
+              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-card disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              onClick={() => void refreshSelectedPlaylist()}
+            >
+              <RefreshIcon size={18} />
+              <span>Refresh playlist</span>
+            </button>
+          )}
           {playlist && (
             <button
               type="button"
@@ -528,7 +559,7 @@ export function PlaylistContextMenuProvider({
         <div className="fixed bottom-28 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover/95 px-4 py-2 text-sm text-foreground shadow-2xl backdrop-blur" role="status">
           {isSaving ? (
             <Loader variant="spinner" size={18} />
-          ) : (toast.startsWith("Saved ") || toast.startsWith("Removed ") || toast === "Url copied to clipboard" || toast === "Local playlist deleted") && (
+          ) : (toast.startsWith("Saved ") || toast.startsWith("Removed ") || toast === "Url copied to clipboard" || toast === "Local playlist deleted" || toast === "Playlist refreshed") && (
             <CheckIcon size={18} aria-hidden="true" />
           )}
           <span>{toast}</span>

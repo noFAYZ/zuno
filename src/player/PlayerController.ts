@@ -1,4 +1,4 @@
-import type { DataSource, StreamData } from "../datasource/DataSource";
+import type { DataSource, DataSourceReadOptions, StreamData } from "../datasource/DataSource";
 import type { Lyrics, LyricsQuery, Track } from "../datasource/types";
 import { logInternalDebug, logInternalError, logInternalInfo, logInternalWarn } from "../internal/logging";
 import { isPrematureEnd } from "./prematureEnd";
@@ -2056,7 +2056,11 @@ export class PlayerController {
     savePlaybackSettings(this.currentPlaybackSettings());
   }
 
-  async getLyrics(track: Track, query?: LyricsQuery): Promise<Lyrics | null> {
-    return this.dataSource.getLyrics?.(track, query) ?? null;
+  async getLyrics(
+    track: Track,
+    query?: LyricsQuery,
+    options?: DataSourceReadOptions,
+  ): Promise<Lyrics | null> {
+    return this.dataSource.getLyrics?.(track, query, options) ?? null;
   }
 }

@@ -200,4 +200,60 @@ function makeDataSource(
   equal(controller.getState().error, null, "quietly");
 }
 
+// Late onFreshness / onUpdate callbacks from an older account must never overwrite a newly
+// selected account's freshness or library state.
+{
+  let currentAccount = "A";
+  let lateOldOnUpdate: ((lib: typeof EMPTY_LIBRARY) => void) | undefined;
+  let lateOldOnFreshness: ((info: { state: "fresh" | "stale"; updatedAtMs: number | null; fromCache: boolean }) => void) | undefined;
+  let resolveOldRefresh: ((lib: typeof EMPTY_LIBRARY) => void) | undefined;
+
+  const accountSwitchDs = {
+    getTrack: async () => ({}),
+    getStreamUrl: async () => "",
+    async restoreSession() {
+      return true;
+    },
+    async selectAccount(id: string) {
+      currentAccount = id;
+    },
+    async switchGoogleAccount(id: string) {
+      currentAccount = id;
+    },
+    async getLibrary(
+      onUpdate?: (lib: typeof EMPTY_LIBRARY) => void,
+      _onError?: (err: unknown) => void,
+      options?: {
+        onFreshness?: (info: { state: "fresh" | "stale"; updatedAtMs: number | null; fromCache: boolean }) => void;
+      },
+    ) {
+      if (currentAccount === "A") {
+        lateOldOnUpdate = onUpdate;
+        lateOldOnFreshness = options?.onFreshness;
+        return await new Promise<typeof EMPTY_LIBRARY>((resolve) => {
+          resolveOldRefresh = resolve;
+        });
+      }
+      options?.onFreshness?.({ state: "fresh", updatedAtMs: 2_000, fromCache: false });
+      return { ...EMPTY_LIBRARY, account: { name: `Account ${currentAccount}`, artworkUrl: undefined } };
+    },
+  };
+
+  const switchController = new LibraryController(accountSwitchDs as never);
+  const oldRefreshPromise = switchController.refresh();
+  await switchController.selectAccount("B");
+
+  equal(switchController.getState().library?.account.name, "Account B", "active account is B");
+  equal(switchController.getState().libraryFreshness?.updatedAtMs, 2_000, "active freshness belongs to B");
+
+  // Fire late callbacks and resolution from Account A's abandoned refresh.
+  lateOldOnFreshness?.({ state: "stale", updatedAtMs: 111, fromCache: true });
+  lateOldOnUpdate?.({ ...EMPTY_LIBRARY, account: { name: "Account A", artworkUrl: undefined } });
+  resolveOldRefresh?.({ ...EMPTY_LIBRARY, account: { name: "Account A", artworkUrl: undefined } });
+  await oldRefreshPromise;
+
+  equal(switchController.getState().library?.account.name, "Account B", "late old account update ignored");
+  equal(switchController.getState().libraryFreshness?.updatedAtMs, 2_000, "late old freshness ignored");
+}
+
 console.log("sessionRecovery.check passed");

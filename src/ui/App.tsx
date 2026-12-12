@@ -2278,6 +2278,7 @@ useEffect(() => {
             {activeTab?.view === "library" && (
               <LibraryPage
                 libraryState={libraryState}
+                libraryController={libraryController}
                 playerController={playerController}
                 onOpenAlbum={handleNavigateAlbum}
                 onOpenArtist={(artist) => handleNavigateArtist(artist)}

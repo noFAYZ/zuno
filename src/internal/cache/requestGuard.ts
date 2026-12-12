@@ -76,6 +76,7 @@ export class RequestGuard {
   private rateLimitedUntilMs = 0;
   private consecutiveRateLimits = 0;
   private cooldownTimer: unknown | null = null;
+  private readonly rateLimitListeners = new Set<() => void>();
 
   constructor(options: RequestGuardOptions = {}) {
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
@@ -101,6 +102,30 @@ export class RequestGuard {
       this.setLimits(2, 1);
     } else {
       this.setLimits(DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_BACKGROUND_CONCURRENT);
+    }
+  }
+
+  subscribeRateLimit(listener: () => void): () => void {
+    this.rateLimitListeners.add(listener);
+    const remaining = this.getRateLimitRemainingMs();
+    if (remaining > 0 && this.cooldownTimer === null) {
+      this.scheduleCooldownDrain(remaining);
+    }
+    return () => {
+      this.rateLimitListeners.delete(listener);
+      if (this.rateLimitListeners.size === 0 && this.queue.length === 0) {
+        this.clearCooldownTimer();
+      }
+    };
+  }
+
+  private notifyRateLimitListeners(): void {
+    for (const listener of [...this.rateLimitListeners]) {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber errors.
+      }
     }
   }
 
@@ -143,6 +168,7 @@ export class RequestGuard {
     }
 
     this.scheduleCooldownDrain(remainingMs);
+    this.notifyRateLimitListeners();
     return remainingMs;
   }
 
@@ -151,10 +177,14 @@ export class RequestGuard {
     if (this.isRateLimited()) {
       return;
     }
+    const hadRateLimit = this.consecutiveRateLimits > 0 || this.rateLimitedUntilMs > 0;
     this.consecutiveRateLimits = 0;
     this.rateLimitedUntilMs = 0;
     this.clearCooldownTimer();
     this.drainQueue();
+    if (hadRateLimit) {
+      this.notifyRateLimitListeners();
+    }
   }
 
   getInFlightCount(): number {
@@ -247,17 +277,26 @@ export class RequestGuard {
   }
 
   reset(): void {
+    const hadRateLimit = this.consecutiveRateLimits > 0 || this.rateLimitedUntilMs > 0;
     this.rateLimitedUntilMs = 0;
     this.consecutiveRateLimits = 0;
     this.clearCooldownTimer();
     this.drainQueue();
+    if (hadRateLimit) {
+      this.notifyRateLimitListeners();
+    }
   }
 
   /** Exposed so deterministic clock tests can flush deferred tasks after advancing `now()`. */
   flushCooldownIfReady(): void {
     if (!this.isRateLimited()) {
+      const hadRateLimit = this.consecutiveRateLimits > 0 || this.rateLimitedUntilMs > 0;
+      this.rateLimitedUntilMs = 0;
       this.clearCooldownTimer();
       this.drainQueue();
+      if (hadRateLimit) {
+        this.notifyRateLimitListeners();
+      }
     }
   }
 
@@ -331,7 +370,13 @@ export class RequestGuard {
 
   private scheduleCooldownDrain(delayMs: number): void {
     this.clearCooldownTimer();
-    if (this.queue.length === 0 || !Number.isFinite(delayMs) || delayMs <= 0) return;
+    if (
+      (this.queue.length === 0 && this.rateLimitListeners.size === 0)
+      || !Number.isFinite(delayMs)
+      || delayMs <= 0
+    ) {
+      return;
+    }
     const chunkMs = Math.min(Math.max(1, Math.ceil(delayMs)), MAX_TIMEOUT_CHUNK_MS);
     this.cooldownTimer = this.setTimer(() => {
       this.cooldownTimer = null;
@@ -341,6 +386,7 @@ export class RequestGuard {
         return;
       }
       this.drainQueue();
+      this.notifyRateLimitListeners();
     }, chunkMs);
   }
 

@@ -9,6 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { motion } from "motion/react";
 import { cn } from "@/lib/utils";
 import { CloseIcon, EyeClosedIcon, EyeIcon, SearchIcon } from "@/ui/icons";
@@ -20,8 +21,8 @@ import {
   SelectValue,
 } from "@/components/motion/select";
 import type { Album, Artist, Playlist, Track } from "../../datasource/types";
-import type { LibraryState } from "../../player/LibraryController";
-import type { PlayerControllerActions } from "../../player/playerStore";
+import type { LibraryController, LibraryState } from "../../player/LibraryController";
+import { libraryController as defaultLibraryController, type PlayerControllerActions } from "../../player/playerStore";
 import { queueDownloads } from "../../player/offlineStore";
 import { getLocalPlaylistItems, subscribeToLocalPlaylists } from "../../player/localPlaylists";
 import { AlbumCard } from "../components/AlbumCard";
@@ -34,6 +35,12 @@ import { useNowPlaying } from "../hooks/useNowPlaying";
 import { useTrackSelection } from "../hooks/useTrackSelection";
 import { isLikedSongsId, likedSongsCover } from "../likedSongsArtwork";
 import { subscribeCacheInvalidation } from "../../internal/cache";
+import {
+  FreshnessBadge,
+  RefreshButton,
+  useWindowFocusRevalidate,
+} from "../components/FreshnessControls";
+import { formatRefreshErrorMessage } from "../components/freshnessFormat";
 import { useHiddenPlaylistIds } from "../settings/hiddenPlaylists";
 import { setLibrarySort, useLibrarySort, type LibrarySort } from "../settings/sortPreferences";
 
@@ -123,12 +130,14 @@ function EmptyState({
  */
 export function LibraryPage({
   libraryState,
+  libraryController = defaultLibraryController,
   playerController,
   onOpenAlbum,
   onOpenArtist,
   onOpenPlaylist,
 }: {
   libraryState: LibraryState;
+  libraryController?: LibraryController;
   playerController: PlayerControllerActions;
   onOpenAlbum: (album: Album) => void;
   onOpenArtist: (artist: Artist) => void;
@@ -136,6 +145,9 @@ export function LibraryPage({
 }) {
   const [tab, setTab] = useState<LibraryTab>("songs");
   const [query, setQuery] = useState("");
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const sort = useLibrarySort();
   const { currentTrackId, isPlaying } = useNowPlaying();
   const { openTrackMenu, openPlaylistPicker } = useTrackContextMenu();
@@ -298,6 +310,37 @@ export function LibraryPage({
     selection.clear();
   }, [selection]);
 
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  }, []);
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
+  const handleManualRefresh = useCallback(async () => {
+    if (isManualRefreshing || libraryState.status === "loading") return;
+    setIsManualRefreshing(true);
+    try {
+      await libraryController.refresh({ forceRefresh: true, suppressFailure: true });
+    } catch (error) {
+      showToast(formatRefreshErrorMessage(error, "Unable to refresh your library."));
+    } finally {
+      setIsManualRefreshing(false);
+    }
+  }, [isManualRefreshing, libraryController, libraryState.status, showToast]);
+
+  useWindowFocusRevalidate({
+    category: "library",
+    enabled: Boolean(libraryState.library && libraryState.status === "ready"),
+    isBusy: isManualRefreshing || libraryState.status === "loading",
+    onRevalidate: () => {
+      void libraryController.revalidateIfStale();
+    },
+  });
+
   /** Arrow keys move within the tablist and wrap; Home and End jump to the ends. */
   const onTabKeyDown = useCallback((event: ReactKeyboardEvent, index: number) => {
     const last = TABS.length - 1;
@@ -344,7 +387,21 @@ export function LibraryPage({
   return (
     <div className="flex flex-col gap-5">
       <header className="flex flex-col gap-5 pb-1">
-        <h1 className="text-4xl font-bold tracking-[-0.03em] text-foreground">Library</h1>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-4xl font-bold tracking-[-0.03em] text-foreground">Library</h1>
+            <FreshnessBadge freshness={libraryState.libraryFreshness} />
+          </div>
+          <RefreshButton
+            onRefresh={() => void handleManualRefresh()}
+            isRefreshing={isManualRefreshing || libraryState.status === "loading"}
+            freshness={libraryState.libraryFreshness}
+            label="Refresh library"
+            showLabel
+            variant="pill"
+            tooltipSide="bottom"
+          />
+        </div>
 
         <div className="flex flex-wrap items-center gap-3">
           {/*
@@ -594,6 +651,16 @@ export function LibraryPage({
           selection.clear();
         }}
       />
+
+      {toast && createPortal(
+        <div
+          className="fixed bottom-28 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover/95 px-4 py-2 text-sm text-foreground shadow-2xl backdrop-blur"
+          role="status"
+        >
+          <span>{toast}</span>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

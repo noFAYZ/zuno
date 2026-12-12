@@ -37,8 +37,22 @@ export class AuthExpiredError extends Error {
   }
 }
 
+export type DataSourceFreshnessState =
+  | "fresh"
+  | "stale"
+  | "refreshing"
+  | "offline-fallback"
+  | "expired-fallback";
+
+export type DataSourceFreshnessInfo = {
+  state: DataSourceFreshnessState;
+  updatedAtMs: number | null;
+  fromCache: boolean;
+};
+
 export type DataSourceReadOptions = {
   forceRefresh?: boolean;
+  onFreshness?: (info: DataSourceFreshnessInfo) => void;
 };
 
 export type StreamData = {
@@ -131,19 +145,32 @@ export abstract class DataSource {
     onError?: (error: unknown) => void,
     options?: DataSourceReadOptions,
   ): Promise<LibrarySnapshot>;
-  getAlbumTracks?(album: Album, onUpdate?: (tracks: Track[]) => void): Promise<Track[]>;
+  getAlbumTracks?(
+    album: Album,
+    onUpdate?: (tracks: Track[]) => void,
+    options?: DataSourceReadOptions,
+  ): Promise<Track[]>;
   setAlbumSaved?(album: Album, saved: boolean): Promise<void>;
-  getArtist?(artistId: string, onUpdate?: (artist: ArtistPage) => void): Promise<ArtistPage>;
+  getArtist?(
+    artistId: string,
+    onUpdate?: (artist: ArtistPage) => void,
+    options?: DataSourceReadOptions,
+  ): Promise<ArtistPage>;
   setArtistSubscribed?(artistId: string, subscribed: boolean): Promise<void>;
   setArtistNotificationLevel?(artistId: string, level: ArtistNotificationLevel): Promise<void>;
   /** The account's notification inbox, newest first. */
   getNotifications?(): Promise<FeedNotification[]>;
   getUnseenNotificationCount?(): Promise<number>;
-  getPlaylistTracks?(playlist: Playlist, onUpdate?: (tracks: Track[]) => void): Promise<Track[]>;
+  getPlaylistTracks?(
+    playlist: Playlist,
+    onUpdate?: (tracks: Track[]) => void,
+    options?: DataSourceReadOptions,
+  ): Promise<Track[]>;
   getPlaylistTrackPage?(
     playlist: Playlist,
     pageKey?: string,
     onUpdate?: (page: TrackPage) => void,
+    options?: DataSourceReadOptions,
   ): Promise<TrackPage>;
   setPlaylistSaved?(playlist: Playlist, saved: boolean): Promise<void>;
   createPlaylist?(title: string, trackIds?: string[]): Promise<Playlist>;
@@ -175,8 +202,12 @@ export abstract class DataSource {
   getRecommendations?(seed: Track, onUpdate?: (tracks: Track[]) => void): Promise<Track[]>;
   /** Discovery shelves for a track: similar artists, related playlists, more from the album. */
   getRelated?(track: Track): Promise<BrowseShelf[]>;
-  getBrowsePage?(target: BrowseTarget): Promise<BrowsePage>;
+  getBrowsePage?(target: BrowseTarget, options?: DataSourceReadOptions): Promise<BrowsePage>;
   /** Releases transient in-memory continuation sessions when the window is minimized/hidden. */
   trimMemory?(): void;
-  getLyrics?(track: Track, query?: LyricsQuery): Promise<Lyrics | null>;
+  getLyrics?(
+    track: Track,
+    query?: LyricsQuery,
+    options?: DataSourceReadOptions,
+  ): Promise<Lyrics | null>;
 }

@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { SpinnerSteps } from "@/components/motion/loader";
 import { CheckIcon, CopyIcon, UserPlusIcon } from "@/ui/icons";
@@ -9,6 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/motion/select";
+import type { DataSourceFreshnessInfo } from "../../datasource/DataSource";
 import type {
   Album,
   Artist,
@@ -31,6 +32,8 @@ import { usePlaylistContextMenu } from "../components/PlaylistContextMenu";
 import { useTrackContextMenu } from "../components/TrackContextMenu";
 import { loadFailedMessage } from "../../internal/connectivity";
 import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import { useWindowFocusRevalidate } from "../components/FreshnessControls";
+import { formatRefreshErrorMessage } from "../components/freshnessFormat";
 import { artistPageMemoryStore, canCommitScopedResult } from "./viewMemoryCache";
 
 type ReleaseFilter = "all" | "album" | "single" | "ep";
@@ -123,10 +126,15 @@ export function ArtistView({
     useState<ArtistNotificationLevel>("personalized");
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [freshness, setFreshness] = useState<DataSourceFreshnessInfo | null>(null);
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
   const [invalidationToken, setInvalidationToken] = useState(0);
   const prevArtistTargetRef = useRef<{ artistId: string; scope: string } | null>(null);
+  const manualRefreshSeqRef = useRef(0);
   const pageRef = useRef<ArtistPage | null>(page);
+  const artistIdRef = useRef<string | undefined>(undefined);
   pageRef.current = page;
+  artistIdRef.current = artist?.id;
   const artistId = artist?.id;
 
   useEffect(() => {
@@ -157,18 +165,31 @@ export function ArtistView({
     const remembered = artistPageMemoryStore.get(artist.id, requestScope);
     const hasVisiblePage = Boolean(remembered || (!isContextChange && pageRef.current));
     if (isContextChange) {
+      manualRefreshSeqRef.current += 1;
       setPage(remembered);
       setIsLoading(!remembered);
       setError(null);
       setFilter("all");
       setShowAllSongs(false);
+      setFreshness(null);
+      setIsManualRefreshing(false);
     }
-    void libraryController.getArtist(artist.id, (updated) => {
-      if (!active || !canCommitScopedResult(requestScope)) return;
-      setPage(updated);
-      setError(null);
-      artistPageMemoryStore.setIfScopeCurrent(artist.id, requestScope, updated);
-    })
+    void libraryController.getArtist(
+      artist.id,
+      (updated) => {
+        if (!active || !canCommitScopedResult(requestScope)) return;
+        setPage(updated);
+        setError(null);
+        artistPageMemoryStore.setIfScopeCurrent(artist.id, requestScope, updated);
+      },
+      {
+        onFreshness: (info) => {
+          if (active && canCommitScopedResult(requestScope)) {
+            setFreshness(info);
+          }
+        },
+      },
+    )
       .then((result) => {
         if (!active || !canCommitScopedResult(requestScope)) return;
         setPage(result);
@@ -224,18 +245,91 @@ export function ArtistView({
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
   }, []);
 
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  }, []);
+
+  const handleManualRefresh = useCallback(async () => {
+    if (!artistId || isManualRefreshing) return;
+    const targetId = artistId;
+    const requestScope = accountScope;
+    const refreshSeq = ++manualRefreshSeqRef.current;
+    const hasVisiblePage = Boolean(pageRef.current);
+    const isRefreshCurrent = () =>
+      manualRefreshSeqRef.current === refreshSeq
+      && artistIdRef.current === targetId
+      && canCommitScopedResult(requestScope);
+    setIsManualRefreshing(true);
+
+    try {
+      const result = await libraryController.getArtist(
+        targetId,
+        undefined,
+        {
+          forceRefresh: true,
+          onFreshness: (info) => {
+            if (isRefreshCurrent()) {
+              setFreshness(info);
+            }
+          },
+        },
+      );
+      if (!isRefreshCurrent()) return;
+      setPage(result);
+      setError(null);
+      setIsLoading(false);
+      artistPageMemoryStore.setIfScopeCurrent(targetId, requestScope, result);
+    } catch (refreshError) {
+      if (!isRefreshCurrent()) return;
+      const message = formatRefreshErrorMessage(refreshError, "Unable to refresh this artist.");
+      if (hasVisiblePage) {
+        showToast(message);
+      } else {
+        setError(message);
+      }
+    } finally {
+      if (isRefreshCurrent()) {
+        setIsManualRefreshing(false);
+      }
+    }
+  }, [accountScope, artistId, isManualRefreshing, libraryController, showToast]);
+
+  useWindowFocusRevalidate({
+    category: "artist",
+    enabled: Boolean(artistId && !isLoading && !error),
+    isBusy: isLoading || isManualRefreshing,
+    onRevalidate: () => {
+      if (!artistId) return;
+      const targetId = artistId;
+      const requestScope = accountScope;
+      void libraryController.getArtist(
+        targetId,
+        (updated) => {
+          if (artistIdRef.current !== targetId || !canCommitScopedResult(requestScope)) return;
+          setPage(updated);
+          artistPageMemoryStore.setIfScopeCurrent(targetId, requestScope, updated);
+        },
+        {
+          onFreshness: (info) => {
+            if (artistIdRef.current === targetId && canCommitScopedResult(requestScope)) {
+              setFreshness(info);
+            }
+          },
+        },
+      ).catch(() => {
+        // Best-effort focus revalidation.
+      });
+    },
+  });
+
   // Before the early return, so the hook count never changes between renders.
   const trackIds = useMemo(
     () => new Set((page?.allSongs ?? []).map((track) => track.id)),
     [page],
   );
   if (!artist || !displayedArtist) return null;
-
-  const showToast = (message: string) => {
-    setToast(message);
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
-  };
 
   const isCurrentCollection = currentTrackId !== null && trackIds.has(currentTrackId);
 
@@ -370,6 +464,13 @@ export function ArtistView({
           />
         }
         actionsDisabled={isLoading || Boolean(error) || !page?.allSongs.length}
+        refresh={{
+          onRefresh: () => void handleManualRefresh(),
+          isRefreshing: isManualRefreshing,
+          freshness,
+          label: "Refresh artist",
+          showFreshnessBadge: true,
+        }}
         playback={{
           onToggle: togglePlayCollection,
           isPlaying: isCurrentCollection && isPlaying,

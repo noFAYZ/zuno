@@ -12,6 +12,7 @@ import {
 import { useReduceMotion } from "../settings/renderEffects";
 import { cn } from "@/lib/utils";
 import { CloseIcon, FullScreenIcon, LyricsIcon, QuitFullScreenIcon, RefreshIcon } from "@/ui/icons";
+import type { DataSourceFreshnessInfo } from "../../datasource/DataSource";
 import type {
   Lyrics,
   LyricsQuery,
@@ -19,6 +20,7 @@ import type {
   LyricsSourceStatus,
   Track,
 } from "../../datasource/types";
+import { FreshnessBadge, RefreshButton } from "../components/FreshnessControls";
 import { LYRICS_SOURCES } from "../../datasource/youtube/lyricsSources";
 import { FloatingPanel } from "../components/FloatingPanel";
 import { logInternalWarn } from "../../internal/logging";
@@ -99,9 +101,11 @@ export function LyricsView({ onClose }: LyricsViewProps) {
   const [translations, setTranslations] = useState<string[] | null>(null);
 
   const [lyrics, setLyrics] = useState<Lyrics | null>(null);
+  const [freshness, setFreshness] = useState<DataSourceFreshnessInfo | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [reloadToken, setReloadToken] = useState(0);
+  const [reloadRequest, setReloadRequest] = useState({ token: 0, force: false });
   // Tagged with its track so skipping to another song drops back to the automatic lookup.
   const [manualQuery, setManualQuery] = useState<(LyricsQuery & { trackId: string }) | null>(null);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -112,6 +116,9 @@ export function LyricsView({ onClose }: LyricsViewProps) {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const lineRefs = useRef<Array<HTMLElement | null>>([]);
   const resumeTimerRef = useRef<number | null>(null);
+  const lyricsTrackIdRef = useRef<string | undefined>(undefined);
+  const hasVisibleLyricsRef = useRef(false);
+  hasVisibleLyricsRef.current = Boolean(lyrics && lyrics.lines.length > 0);
 
   const lines = lyrics?.lines ?? [];
   const isSynced = isSyncedLyrics(lyrics);
@@ -152,28 +159,59 @@ export function LyricsView({ onClose }: LyricsViewProps) {
 
   useEffect(() => {
     let cancelled = false;
-    setLyrics(null);
-    setFailed(false);
-    setActiveIndex(-1);
-    setFocusIndex(null);
-    lineRefs.current = [];
-    if (!track) return;
+    const isSameTrackForceRefresh = Boolean(
+      track
+      && lyricsTrackIdRef.current === track.id
+      && reloadRequest.force
+      && hasVisibleLyricsRef.current,
+    );
+    lyricsTrackIdRef.current = track?.id;
 
-    setIsLoading(true);
+    if (!isSameTrackForceRefresh) {
+      setLyrics(null);
+      setFreshness(null);
+      setFailed(false);
+      setIsRefreshing(false);
+      setActiveIndex(-1);
+      setFocusIndex(null);
+      lineRefs.current = [];
+    }
+    if (!track) {
+      setIsLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+
+    if (isSameTrackForceRefresh) {
+      setIsRefreshing(true);
+    } else {
+      setIsLoading(true);
+    }
     const query = manualQuery?.trackId === track.id ? manualQuery : undefined;
-    void playerController.getLyrics(track, query)
+    void playerController.getLyrics(track, query, {
+      forceRefresh: reloadRequest.force,
+      onFreshness: (info) => {
+        if (!cancelled) setFreshness(info);
+      },
+    })
       .then((result) => {
-        if (!cancelled) setLyrics(result);
+        if (!cancelled) {
+          setLyrics(result);
+          setFailed(false);
+        }
       })
       .catch((error) => {
         logInternalWarn("LyricsView load failed", {
           trackId: track.id,
           error: error instanceof Error ? error.message : String(error),
         });
-        if (!cancelled) setFailed(true);
+        if (!cancelled && !isSameTrackForceRefresh) setFailed(true);
       })
       .finally(() => {
-        if (!cancelled) setIsLoading(false);
+        if (!cancelled) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
       });
 
     return () => {
@@ -181,7 +219,7 @@ export function LyricsView({ onClose }: LyricsViewProps) {
     };
     // Keyed on the id: a re-created track object for the same song must not refetch and flicker.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [track?.id, reloadToken, manualQuery]);
+  }, [track?.id, reloadRequest, manualQuery]);
 
   /*
    * Every provider is a network call, so a song opened offline has nothing to show. Retrying
@@ -191,7 +229,9 @@ export function LyricsView({ onClose }: LyricsViewProps) {
    */
   const wasOnlineRef = useRef(isOnline);
   const retryAfterReconnect = useEffectEvent(() => {
-    if (!isLoading && !hasLines && track) setReloadToken((token) => token + 1);
+    if (!isLoading && !hasLines && track) {
+      setReloadRequest((current) => ({ token: current.token + 1, force: true }));
+    }
   });
   useEffect(() => {
     const wasOnline = wasOnlineRef.current;
@@ -474,6 +514,18 @@ export function LyricsView({ onClose }: LyricsViewProps) {
       </p>
 
       <div className="absolute right-4 top-4 z-20 flex items-center gap-2">
+        {track && (
+          <RefreshButton
+            onRefresh={() =>
+              setReloadRequest((current) => ({ token: current.token + 1, force: true }))}
+            isRefreshing={isRefreshing}
+            freshness={freshness}
+            disabled={isLoading}
+            label="Refresh lyrics"
+            variant="compact-circle"
+            tooltipSide="bottom"
+          />
+        )}
         <button
           type="button"
           className="flex size-9 items-center justify-center rounded-full bg-card/60 text-muted-foreground backdrop-blur transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -564,7 +616,9 @@ export function LyricsView({ onClose }: LyricsViewProps) {
               {!isLoading && track && !hasLines && (
                 <LyricsMessage
                   text={emptyMessage}
-                  onRetry={isOnline ? () => setReloadToken((token) => token + 1) : undefined}
+                  onRetry={isOnline
+                    ? () => setReloadRequest((current) => ({ token: current.token + 1, force: true }))
+                    : undefined}
                 />
               )}
 
@@ -662,6 +716,7 @@ export function LyricsView({ onClose }: LyricsViewProps) {
           ) : (
             sourceLabel && <span className="truncate">via {sourceLabel}</span>
           )}
+          {hasLines && freshness && <FreshnessBadge freshness={freshness} />}
         </span>
         {track && (
           <span className="flex shrink-0 items-center gap-2">

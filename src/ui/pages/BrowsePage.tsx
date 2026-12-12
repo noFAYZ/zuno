@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import { SpinnerSteps } from "@/components/motion/loader";
 import { ArrowLeftIcon, DownloadIcon, PlayIcon, ShuffleIcon } from "@/ui/icons";
 import { playDownloads } from "../downloadsPlayback";
+import type { DataSourceFreshnessInfo } from "../../datasource/DataSource";
 import type {
   Album,
   Artist,
@@ -22,6 +24,12 @@ import { useTrackContextMenu } from "../components/TrackContextMenu";
 import { useNowPlaying } from "../hooks/useNowPlaying";
 import { loadFailedMessage } from "../../internal/connectivity";
 import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import {
+  FreshnessBadge,
+  RefreshButton,
+  useWindowFocusRevalidate,
+} from "../components/FreshnessControls";
+import { formatRefreshErrorMessage } from "../components/freshnessFormat";
 import { canCommitScopedResult } from "./viewMemoryCache";
 
 /**
@@ -103,9 +111,21 @@ export function BrowsePage({
   const [invalidationToken, setInvalidationToken] = useState(0);
   const [page, setPage] = useState<BrowsePageData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [freshness, setFreshness] = useState<DataSourceFreshnessInfo | null>(null);
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
   const { currentTrackId, isPlaying } = useNowPlaying();
   const { openTrackMenu, openPlaylistPicker } = useTrackContextMenu();
+  const pageRef = useRef<BrowsePageData | null>(page);
+  const targetRef = useRef<BrowseTarget>(target);
+  const targetKey = typeof target === "string" ? target : `${target.browseId}:${target.params ?? ""}`;
+  const targetKeyRef = useRef(targetKey);
+  const manualRefreshSeqRef = useRef(0);
+  pageRef.current = page;
+  targetRef.current = target;
+  targetKeyRef.current = targetKey;
 
   useEffect(() => subscribeCacheInvalidation((event) => {
     if (event.reason === "privacy") return;
@@ -119,16 +139,26 @@ export function BrowsePage({
   }), []);
 
   useEffect(() => {
+    manualRefreshSeqRef.current += 1;
+    setIsManualRefreshing(false);
     // Downloads never hits the network, so the feed fetch is skipped entirely.
-    if (isDownloads) return;
+    if (isDownloads) {
+      setFreshness(null);
+      return;
+    }
 
     let cancelled = false;
     const requestScope = accountScope;
     setPage(null);
     setError(null);
+    setFreshness(null);
 
     libraryController
-      .getBrowsePage(target)
+      .getBrowsePage(target, {
+        onFreshness: (info) => {
+          if (!cancelled && canCommitScopedResult(requestScope)) setFreshness(info);
+        },
+      })
       .then((loaded) => {
         if (!cancelled && canCommitScopedResult(requestScope)) setPage(loaded);
       })
@@ -144,6 +174,85 @@ export function BrowsePage({
     };
   }, [accountScope, invalidationToken, isDownloads, libraryController, surface, target]);
 
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  }, []);
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
+  const handleManualRefresh = useCallback(async () => {
+    if (isDownloads || isManualRefreshing) return;
+    const activeTarget = targetRef.current;
+    const activeTargetKey = targetKeyRef.current;
+    const requestScope = accountScope;
+    const refreshSeq = ++manualRefreshSeqRef.current;
+    const hasVisiblePage = pageRef.current !== null;
+    setIsManualRefreshing(true);
+
+    const isRefreshCurrent = () =>
+      manualRefreshSeqRef.current === refreshSeq
+      && targetKeyRef.current === activeTargetKey
+      && canCommitScopedResult(requestScope);
+
+    try {
+      const loaded = await libraryController.getBrowsePage(activeTarget, {
+        forceRefresh: true,
+        onFreshness: (info) => {
+          if (isRefreshCurrent()) {
+            setFreshness(info);
+          }
+        },
+      });
+      if (!isRefreshCurrent()) return;
+      setPage(loaded);
+      setError(null);
+    } catch (cause) {
+      if (!isRefreshCurrent()) return;
+      logInternalError("BrowsePage.refresh failed", cause, { surface });
+      const message = formatRefreshErrorMessage(cause, "Could not refresh this feed.");
+      if (hasVisiblePage) {
+        showToast(message);
+      } else {
+        setError(message);
+      }
+    } finally {
+      if (isRefreshCurrent()) {
+        setIsManualRefreshing(false);
+      }
+    }
+  }, [accountScope, isDownloads, isManualRefreshing, libraryController, showToast, surface]);
+
+  useWindowFocusRevalidate({
+    category: "browse",
+    enabled: !isDownloads && page !== null && !error,
+    isBusy: isManualRefreshing || page === null,
+    onRevalidate: () => {
+      const activeTarget = targetRef.current;
+      const activeTargetKey = targetKeyRef.current;
+      const requestScope = accountScope;
+      void libraryController
+        .getBrowsePage(activeTarget, {
+          onFreshness: (info) => {
+            if (targetKeyRef.current === activeTargetKey && canCommitScopedResult(requestScope)) {
+              setFreshness(info);
+            }
+          },
+        })
+        .then((loaded) => {
+          if (targetKeyRef.current === activeTargetKey && canCommitScopedResult(requestScope)) {
+            setPage(loaded);
+          }
+        })
+        .catch(() => {
+          // Best-effort focus revalidation.
+        });
+    },
+  });
+
   const playShelfTrack = (shelfTracks: Track[], track: Track) => {
     void playerController.playTrackById(track.id, shelfTracks);
   };
@@ -151,20 +260,34 @@ export function BrowsePage({
   return (
     <div className="flex flex-col gap-6">
       <header className="flex flex-col gap-3">
-        <div className="flex items-center gap-2">
-          {drillDown.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setDrillDown((stack) => stack.slice(0, -1))}
-              aria-label="Back"
-              className="grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <ArrowLeftIcon size={18} aria-hidden="true" />
-            </button>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {drillDown.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setDrillDown((stack) => stack.slice(0, -1))}
+                aria-label="Back"
+                className="grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <ArrowLeftIcon size={18} aria-hidden="true" />
+              </button>
+            )}
+            <h1 className="text-3xl font-bold tracking-[-0.02em] text-foreground">
+              {drillDown[drillDown.length - 1]?.title ?? (isDownloads ? "Downloads" : "Browse")}
+            </h1>
+            {!isDownloads && <FreshnessBadge freshness={freshness} />}
+          </div>
+          {!isDownloads && (
+            <RefreshButton
+              onRefresh={() => void handleManualRefresh()}
+              isRefreshing={isManualRefreshing}
+              freshness={freshness}
+              label="Refresh feed"
+              showLabel
+              variant="pill"
+              tooltipSide="bottom"
+            />
           )}
-          <h1 className="text-3xl font-bold tracking-[-0.02em] text-foreground">
-            {drillDown[drillDown.length - 1]?.title ?? (isDownloads ? "Downloads" : "Browse")}
-          </h1>
         </div>
         <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Browse feed">
           {SURFACES.map((item) => (
@@ -347,6 +470,16 @@ export function BrowsePage({
               { browseId: link.browseId, title: link.title, params: link.params },
             ])}
         />
+      )}
+
+      {toast && createPortal(
+        <div
+          className="fixed bottom-28 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover/95 px-4 py-2 text-sm text-foreground shadow-2xl backdrop-blur"
+          role="status"
+        >
+          <span>{toast}</span>
+        </div>,
+        document.body,
       )}
     </div>
   );
