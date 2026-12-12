@@ -18,10 +18,11 @@ Runs before React mounts, in this order:
 4. `applyPaperPcMode()` / `applyNativeWindowControls()` — synchronous theme + decoration flags from localStorage.
 5. `hydrateMainWindowGeometry()` → `restoreMainWindowGeometry()`.
 6. `Promise.all` of ~18 `hydrate*` functions (paperPc, theme, windowControls, miniPlayer, playerControls, queuePanel, tray, audioQuality, audioEngineMode, lastFm, discord, sidebar, keyboardShortcuts, toolbarItems, homeSections, playbackSettings, playHistory, sessionRestore) — these reconcile localStorage against Rust-owned durable settings.
-7. `DiscordRpcService.init()`.
-8. `window.error` + `window.unhandledrejection` → `logInternalError`.
-9. `createRoot().render(<StrictMode><ErrorBoundary label="Zuno"><App/></ErrorBoundary></StrictMode>)` — the outermost boundary exists because a desktop shell has no address bar to reload a blank window from.
-10. `syncLocalAudioWatcher()` and `listen("local-audio-changed")` → `notifyLocalPlaylistsChanged()`.
+8. `hydratePaperPcMode().then(() => hydrateCacheSettings())` — cache budgets and profile are applied after the low-memory mode is known.
+9. `DiscordRpcService.init()`.
+10. `window.error` + `window.unhandledrejection` → `logInternalError`.
+11. `createRoot().render(<StrictMode><ErrorBoundary label="Zuno"><App/></ErrorBoundary></StrictMode>)` — the outermost boundary exists because a desktop shell has no address bar to reload a blank window from.
+12. `syncLocalAudioWatcher()` and `listen("local-audio-changed")` → `notifyLocalPlaylistsChanged()`.
 
 ### `src/mini.tsx` — mini-player window
 
@@ -142,6 +143,7 @@ Tailwind classes inline; there are no `*.module.css` files.
 | `TrackRow.tsx` | The one row used by every track list. `memo`'d with `propsEqual`, which ignores handler identity — comparing inline arrows with `Object.is` meant the memo never returned true and did nothing at all, rebuilding 500 rows to repaint two. Handlers are invoked through a ref refreshed each render, which is what makes that safe. Also carries `content-visibility: auto` with `contain-intrinsic-size: auto 52px`, so off-screen rows skip layout, paint and compositing — see §8. |
 | `TrackContextMenu.tsx` | React context provider + menu: like/dislike, play next, add to queue, add to playlist (with submenu and pending state), remove from playlist, download/remove download, edit tags (local files), copy link, search artist, go to related. Viewport-edge flipping via `useLayoutEffect`. |
 | `PlaylistContextMenu.tsx` | Same pattern for playlists/albums: play, save/unsave, rename/describe/delete, local-playlist management, import/export, download all, remove. |
+| `FreshnessControls.tsx` | Shared freshness badge, refresh button, rate-limit countdown, and active-view focus revalidation. Manual refreshes still respect YouTube's 429/503 cooldown; focus revalidation runs only for the mounted view, while online, in `Balanced` or `Fresh` mode. |
 | `SelectionBar.tsx` | Bulk actions for a multi-selection, floating above the player bar so it doesn't push the list around as it appears. |
 | `MediaHeader.tsx` | Shared album/playlist/artist header. Its "24 songs · 1 hr 32 min" line drops the duration unless every counted track reported one *and* the list is fully loaded — YouTube omits `durationSec` on most playlist entries, and summing what happens to be present read "98 songs · 3 min". |
 | `BrowseShelves.tsx` | Horizontal scrollable shelves for browse/related surfaces, clipped at the edge to hint at more. |
@@ -203,7 +205,7 @@ A transparent always-on-top pill in its own window (~1.1k lines).
 | `RelatedPage.tsx` | `getRelated` shelves for a single track. |
 | `SearchResultsPage.tsx` | Mixed results grouped by artists / tracks / albums / playlists, painted incrementally from streaming `onUpdate` callbacks, with per-category drill-down. |
 | `LyricsView.tsx` | Overlay. Synced lyrics scroll to the active line; per-track timing offset, font scale, translation, and a source-attempt trail. Whether a karaoke highlight runs is decided by `lyricsTiming.ts` from the lines themselves, not from the provider's `timing` field — one line without a start time makes the highlight jump backwards. |
-| `SettingsPage.tsx` | Six tabs: **Account** (sign-in, accounts, Last.fm, Discord, updates, delete all data), **Appearance** (theme light/dark/system, Paper-PC mode, made-for-you sections), **Playback** (audio engine, signed-in stream resolution, YouTube history reporting, streaming/download quality, gapless, crossfade, transitions, lyrics translation/size/source), **Library** (cache size and clearing, local music folders via `dialog:open` → `local_audio_scan`, downloads ceiling), **Window** (decorations, control style, mini player, sidebar mode, tray, geometry, session restore, autostart), **Shortcuts** (rebinding). |
+| `SettingsPage.tsx` | Six tabs: **Account** (sign-in, accounts, Last.fm, Discord, updates, delete all data), **Appearance** (theme light/dark/system, Paper-PC mode, made-for-you sections), **Playback** (audio engine, signed-in stream resolution, YouTube history reporting, streaming/download quality, gapless, crossfade, transitions, lyrics translation/size/source), **Library** (Storage & Cache profiles, disk and memory budgets, per-category usage/clearing, search/browse privacy, legacy migration, local music folders, downloads ceiling), **Window** (decorations, control style, mini player, sidebar mode, tray, geometry, session restore, autostart), **Shortcuts** (rebinding). |
 | `collectTrackPages.ts` | Pages a track list to the end. Extracted from the views because the loop's *termination* is what fails quietly — a cursor that stops advancing spins forever (`collectTrackPages.check.ts`). |
 | `pageSearchKeyboard.ts` | `shouldStartPageSearch()` — see §2. |
 
@@ -239,10 +241,54 @@ and `storage` (for cross-window sync). Writes go to localStorage **and** durable
 | `lyricsOffset.ts` | Per-track timing nudge. LRCLIB matches on title/artist/±2 s duration, which is loose enough to return a different master whose words land a second off. |
 | `lastfm.ts` / `discord.ts` | Scrobbling and rich-presence enable flags + connection state. |
 | `autostart.ts` | `tauri-plugin-autostart` enable/disable/isEnabled. |
+| `cacheSettings.ts` | Sync profile, minimize-time memory trimming, artwork blob budget, JS view memo toggle, and search/browse caching privacy toggle. Applies Paper-PC's automatic low-memory budgets. |
+| `storageSettings.ts` | Disk-cache size bounds/presets, category groups, usage summaries, and legacy cache/membership migration reporting. |
 
 Non-`ui/settings` siblings that follow the same contract: `internal/audioQuality.ts` (streaming and
 download caps set independently — the reason to cap one is not the reason to cap the other) and
 `internal/lyricsSourcePreference.ts`.
+
+### Cache freshness and storage
+
+`datasource/youtube/cacheScope.ts` puts account-specific entries under `acct:<scope>:`. A signed-in
+scope includes the account slot and a hash of the active channel key; signed-out data uses `guest`.
+This keeps account libraries and playlists from being served across sign-in or channel changes.
+The one-time cleanup removes legacy unscoped account, playlist, search, browse, and recommendation
+keys from v2 before those reads begin. It leaves public track metadata, lyrics, translations, and the
+separate v1 directory untouched.
+
+`fetchWithCachePolicy()` applies a category-specific policy from `internal/cache/policy.ts`:
+
+- A fresh entry returns without a network request.
+- A stale entry returns immediately and may start a deduplicated, bounded background refresh. The
+  `Eco` profile disables automatic background refresh; `Balanced` and `Fresh` enable it for eligible
+  categories.
+- An expired or missing entry is fetched in the foreground. If that request fails, retained data
+  can still be returned as an offline or error fallback.
+- Explicit refreshes do not bypass the shared YouTube 429/503 cooldown. Mutation epochs prevent an
+  older in-flight response from overwriting a newer edit, clear, or account change.
+
+The profiles change freshness windows, retention, background refresh, and request concurrency;
+they do not change the cache's data shape. `FreshnessControls` exposes the resulting status in
+catalog and library views. Focus revalidation is limited to the active mounted view and is skipped
+while offline, busy, hidden, or rate-limited.
+
+`internal/cache/store.ts` coordinates the policy and the in-memory memo with the Rust backend. The
+default memo is bounded to 16 entries / 4 MiB. `boundedMemoryMap.ts` also registers view and
+continuation caches for shared trimming. Minimizing or hiding the window can trim these caches and
+the Rust index buffers; restoring returns to normal budgets. Paper-PC mode disables the JS view
+memo and lowers automatic artwork blob storage to 4 MiB (16 MiB otherwise). Artwork blob limits can
+also be set explicitly in Settings.
+
+The Library tab's **Storage & Cache** controls expose disk usage by category, category clearing,
+the 64 MiB–16 GiB disk limit, profile selection, memory budgets, and search/browse caching. Turning
+search/browse caching off removes those entries immediately and blocks future cache reads and
+writes. **Clear all cache** removes cached API metadata and in-memory proxied artwork blobs; it
+preserves offline downloads, account sessions, local playlists, and play history/dislikes.
+
+The v1 migration is separate from the one-time unscoped-key cleanup. It copies reusable public
+track, lyric, and translation entries into v2 without changing v1. Playlist-membership migration is
+account-scoped and requires a signed-in account; deleting the old v1 cache is an independent action.
 
 ---
 
@@ -352,7 +398,7 @@ saved, selected). The weight change *is* the state signal. Solar ships no brand 
 - **`memo` with `propsEqual`, not the default**, for row components handed inline arrows — and route the handlers through a ref so it stays correct.
 - **The track lists are not windowed, deliberately.** `PlaylistView`, `AlbumView`, `SearchResultsPage`, `HistoryPage` and `QueuePanel` all map the full array; the `IntersectionObserver` in `PlaylistView` is infinite-scroll paging, not virtualization. Windowing fights two features that need the whole index space — drag-reorder (the dragged row must survive scrolling out of range) and `useTrackSelection`'s shift-range. `content-visibility: auto` on `TrackRow` buys most of the rendering win for one line instead: the nodes stay, the work does not. Use `contain-intrinsic-size` with the `auto` keyword so the browser prefers the height it last measured and the literal only covers rows never yet on screen.
 - **Policy belongs in a named method, not a flag on a shared one.** `resolveStreamUrl` and `resolveDownloadUrl` wrap one private core; only the playback wrapper reads the authenticated-streaming setting, so downloads cannot inherit it through a mis-edited condition. A `purpose` parameter would have left that guarantee resting on a boolean.
-- **Bound every module-level cache.** `artworkCache` (16 MB of blobs, 500 entries), `HomePage`'s `suggestionCache` (20 entries), `playHistory` (500), `playlistMembership` (1000) all evict oldest-first. A `Map` keyed by anything that varies with use — a tab id, a search key, a recently-played signature — grows for as long as the app is open.
+- **Bound every module-level cache.** Artwork blobs have a configurable byte budget (16 MiB automatically, or 4 MiB in Paper-PC mode); artwork resolutions, view memos, suggestions, and playlist continuation state are separately bounded. `playHistory` (500) and `playlistMembership` (1000) also evict oldest-first. A `Map` keyed by anything that varies with use — a tab id, a search key, a recently-played signature — grows for as long as the app is open.
 - **Log through `internal/logging.ts`**, never raw `console.*` — it redacts secrets and mirrors to the on-disk log.
 - **Non-trivial pure logic gets a `*.check.ts`** next to it, run by `npm run check`. That is the whole frontend test story; there is no component harness.
 - **Optimistic mutations roll back**: `LibraryController` snapshots the previous library, applies the change, and restores on error. Match that pattern for new mutations.
