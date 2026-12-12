@@ -4815,6 +4815,10 @@ pub fn run() {
         context.config_mut().build.frontend_dist = Some(FrontendDist::Url(url));
         builder = builder.plugin(tauri_plugin_localhost::Builder::new(port).build());
     }
+    // `tauri-plugin-localhost` is only registered in release builds, so keep it referenced in
+    // debug/test builds to satisfy Cargo's `unused_dependencies` lint.
+    #[cfg(debug_assertions)]
+    use tauri_plugin_localhost as _;
 
     #[cfg(target_os = "windows")]
     let builder = builder.manage(windows_media::WindowsMediaSession::new());

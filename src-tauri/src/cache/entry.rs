@@ -740,8 +740,7 @@ mod tests {
             None,
         );
         let err = write_entry_atomic_checked(&path, &replacement)
-            .err()
-            .expect("overwriting read-only target on Windows must fail");
+            .expect_err("overwriting read-only target on Windows must fail");
         assert!(err.is_unwritable, "read-only target must report is_unwritable");
         assert!(!err.may_be_disk_full, "read-only error must not claim disk full");
 
