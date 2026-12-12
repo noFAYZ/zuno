@@ -264,17 +264,30 @@ export class CacheStore {
   }
 
   async setDisabledCategories(categories: CacheCategory[]): Promise<CacheStats> {
+    const previousDisabled = new Set(this.disabledCategories);
     const nextSet = new Set(categories);
     this.disabledCategories.clear();
     for (const category of nextSet) {
       this.disabledCategories.add(category);
       this.bumpCategoryEpoch(category);
     }
-    const stats = await this.backend.setDisabledCategories([...nextSet]);
-    for (const category of nextSet) {
-      emitCacheInvalidation({ type: "category", category }, "privacy", this.now());
+    try {
+      const stats = await this.backend.setDisabledCategories([...nextSet]);
+      for (const category of nextSet) {
+        emitCacheInvalidation({ type: "category", category }, "privacy", this.now());
+      }
+      return stats;
+    } catch (error) {
+      // Restore previous disabled categories if backend persistence failed so UI/store stay aligned.
+      this.disabledCategories.clear();
+      for (const category of previousDisabled) {
+        this.disabledCategories.add(category);
+      }
+      for (const category of nextSet) {
+        this.bumpCategoryEpoch(category);
+      }
+      throw error;
     }
-    return stats;
   }
 
   async setSearchBrowseCachingEnabled(enabled: boolean): Promise<CacheStats> {

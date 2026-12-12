@@ -15,6 +15,7 @@ import {
   __artworkCacheForTest,
   clearArtworkCache,
   forgetResolvedArtworkUrl,
+  getArtworkCacheStats,
   getArtworkMaxBlobBytes,
   getResolvedArtworkUrl,
   hasArtworkFailed,
@@ -238,6 +239,13 @@ __artworkCacheForTest.reset();
   const resolvedAfterClear = await pending;
   equal(resolvedAfterClear, null, "in-flight proxy fetch discarded when cache is cleared");
   equal(getResolvedArtworkUrl("cleared-midflight"), undefined, "post-clear cache remains empty");
+
+  rememberResolvedArtworkUrl("stats-plain", "https://cdn/stats.jpg");
+  rememberResolvedArtworkUrl("stats-blob", "blob:stats-1", { ownsObjectUrl: true, byteLength: 2048 });
+  const stats = getArtworkCacheStats();
+  equal(stats.entryCount, 2, "stats counts resolved entries");
+  equal(stats.blobCount, 1, "stats counts owned blobs");
+  equal(stats.blobBytes, 2048, "stats reports owned blob bytes");
 }
 
 console.log("artworkCache: ok");

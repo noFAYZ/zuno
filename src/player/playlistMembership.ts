@@ -32,6 +32,29 @@ function resetInMemoryCache(): void {
   cached = {};
 }
 
+function safeGetItem(key: string): { ok: true; value: string | null } | { ok: false } {
+  if (typeof window === "undefined") return { ok: true, value: null };
+  try {
+    return { ok: true, value: localStorage.getItem(key) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function safeSetItem(key: string, value: string): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getMembershipAccountScope(): string | null {
+  return activeScope;
+}
+
 export function setMembershipAccountScope(scope: string | null): void {
   const normalized = scope?.trim() || null;
   if (normalized === activeScope) return;
@@ -49,6 +72,124 @@ export function clearLegacyPlaylistMembership(): void {
   if (!activeScope) {
     resetInMemoryCache();
   }
+}
+
+export interface LegacyPlaylistMembershipSummary {
+  count: number;
+  hasRawKey: boolean;
+  corrupt: boolean;
+  storageError: boolean;
+}
+
+export function getLegacyPlaylistMembershipSummary(): LegacyPlaylistMembershipSummary {
+  const readResult = safeGetItem(LEGACY_STORAGE_KEY);
+  if (!readResult.ok) {
+    return { count: 0, hasRawKey: false, corrupt: false, storageError: true };
+  }
+  const raw = readResult.value;
+  if (!raw) {
+    return { count: 0, hasRawKey: false, corrupt: false, storageError: false };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { count: 0, hasRawKey: true, corrupt: true, storageError: false };
+    }
+    return {
+      count: Object.keys(parsed).length,
+      hasRawKey: true,
+      corrupt: false,
+      storageError: false,
+    };
+  } catch {
+    return { count: 0, hasRawKey: true, corrupt: true, storageError: false };
+  }
+}
+
+export function getLegacyPlaylistMembershipCount(): number {
+  return getLegacyPlaylistMembershipSummary().count;
+}
+
+export type LegacyMembershipMigrationStatus =
+  | "migrated"
+  | "up-to-date"
+  | "nothing-to-migrate"
+  | "signed-out"
+  | "corrupt"
+  | "storage-failed";
+
+export interface LegacyMembershipMigrationResult {
+  importedCount: number;
+  status: LegacyMembershipMigrationStatus;
+}
+
+/**
+ * Non-destructively copies `ytc-playlist-membership-v1` entries into the active signed-in account's
+ * scoped `ytc-playlist-membership-v2:` record without deleting the legacy v1 key.
+ * Refuses to write into guest (`"guest"`) or unscoped (`null`) storage.
+ */
+export function migrateLegacyPlaylistMembershipDetailed(): LegacyMembershipMigrationResult {
+  if (typeof window === "undefined" || !activeScope || activeScope === "guest") {
+    return { importedCount: 0, status: "signed-out" };
+  }
+  const readResult = safeGetItem(LEGACY_STORAGE_KEY);
+  if (!readResult.ok) {
+    return { importedCount: 0, status: "storage-failed" };
+  }
+  const legacyRaw = readResult.value;
+  if (!legacyRaw) {
+    return { importedCount: 0, status: "nothing-to-migrate" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(legacyRaw);
+  } catch {
+    return { importedCount: 0, status: "corrupt" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { importedCount: 0, status: "corrupt" };
+  }
+
+  const current = read();
+  const next: MembershipRecord = { ...current };
+  let importedTracks = 0;
+  let validEntriesSeen = 0;
+
+  for (const [trackId, playlistIds] of Object.entries(parsed)) {
+    if (!trackId || !Array.isArray(playlistIds)) continue;
+    const cleanIds = playlistIds
+      .filter((id): id is string => typeof id === "string")
+      .map(barePlaylistId)
+      .filter(Boolean);
+    if (cleanIds.length === 0) continue;
+    validEntriesSeen += 1;
+
+    const existing = next[trackId] ?? [];
+    const merged = [...new Set([...existing, ...cleanIds])];
+    if (merged.length > existing.length || !(trackId in next)) {
+      next[trackId] = merged;
+      importedTracks += 1;
+    }
+  }
+
+  if (importedTracks > 0) {
+    const persisted = write(next);
+    if (!persisted) {
+      // Do not claim migration succeeded or mask future retries when storage write failed.
+      resetInMemoryCache();
+      return { importedCount: 0, status: "storage-failed" };
+    }
+    return { importedCount: importedTracks, status: "migrated" };
+  }
+  return {
+    importedCount: 0,
+    status: validEntriesSeen > 0 ? "up-to-date" : "nothing-to-migrate",
+  };
+}
+
+export function migrateLegacyPlaylistMembership(): number {
+  return migrateLegacyPlaylistMembershipDetailed().importedCount;
 }
 
 export function clearMembershipForAccountPrefix(scopePrefix: string): void {
@@ -79,7 +220,13 @@ export function clearMembershipForAccountPrefix(scopePrefix: string): void {
 function read(): MembershipRecord {
   if (typeof window === "undefined") return {};
   const storageKey = getStorageKey();
-  const raw = localStorage.getItem(storageKey);
+  const readResult = safeGetItem(storageKey);
+  if (!readResult.ok) {
+    // Storage APIs can throw in strict privacy mode; keep session in-memory fallback when available.
+    if (storageKey === cachedStorageKey) return cached;
+    return {};
+  }
+  const raw = readResult.value;
   if (storageKey === cachedStorageKey && raw === cachedRaw) return cached;
 
   cachedStorageKey = storageKey;
@@ -103,8 +250,8 @@ function read(): MembershipRecord {
   return cached;
 }
 
-function write(next: MembershipRecord): void {
-  if (typeof window === "undefined") return;
+function write(next: MembershipRecord): boolean {
+  if (typeof window === "undefined") return false;
   const storageKey = getStorageKey();
   const trackIds = Object.keys(next);
   const pruned = trackIds.length > MAX_REMEMBERED_TRACKS
@@ -113,10 +260,11 @@ function write(next: MembershipRecord): void {
       )
     : next;
 
+  const serialized = JSON.stringify(pruned);
   cachedStorageKey = storageKey;
-  cachedRaw = JSON.stringify(pruned);
+  cachedRaw = serialized;
   cached = pruned;
-  localStorage.setItem(storageKey, cachedRaw);
+  return safeSetItem(storageKey, serialized);
 }
 
 /**

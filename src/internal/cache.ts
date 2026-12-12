@@ -1,6 +1,13 @@
+import { invoke } from "@tauri-apps/api/core";
 import { clearArtworkCache } from "./artworkCache";
 import { cacheStore } from "./cache/store";
-import type { CacheReadOptions, CacheStats, CacheWriteOptions } from "./cache/types";
+import type {
+  CacheReadOptions,
+  CacheStats,
+  CacheWriteOptions,
+  LegacyCacheMigrateResult,
+  LegacyCacheStatus,
+} from "./cache/types";
 
 export * from "./cache/types";
 export * from "./cache/policy";
@@ -88,4 +95,16 @@ export function clearCache(): Promise<CacheStats> {
   // would leave the UI serving blobs the user just asked to delete.
   clearArtworkCache();
   return cacheStore.clearAll();
+}
+
+export function getLegacyCacheStatus(): Promise<LegacyCacheStatus> {
+  return invoke<LegacyCacheStatus>("cache_legacy_status");
+}
+
+export function migrateLegacyCache(): Promise<LegacyCacheMigrateResult> {
+  return invoke<LegacyCacheMigrateResult>("cache_migrate_legacy");
+}
+
+export function deleteLegacyCache(): Promise<boolean> {
+  return invoke<boolean>("cache_delete_legacy");
 }

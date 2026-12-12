@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +11,8 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 /// Hard bound shared with `CacheIndex` so no entry written to disk can ever fail index decode.
 pub const MAX_CACHE_KEY_BYTES: usize = 8192;
+/// Hard bound per cache entry file on disk so malformed/corrupt multi-GB files never OOM reads.
+pub const MAX_CACHE_ENTRY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[cfg(unix)]
 const OWNER_ONLY_DIR_MODE: u32 = 0o700;
@@ -430,19 +432,51 @@ pub fn system_time_to_ms(time: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// Reads and normalizes a cache entry from disk. Returns `None` if missing, invalid, or corrupt.
-pub fn read_entry(path: &Path) -> Option<CacheEntry> {
-    let metadata = fs::metadata(path).ok()?;
-    let bytes = fs::read(path).ok()?;
+/// Reads and normalizes a cache entry from disk up to `max_file_bytes`, rejecting symlinks,
+/// empty or oversized files, malformed JSON/metadata, or mismatched content hashes.
+pub fn read_entry_with_limit(path: &Path, max_file_bytes: u64) -> Option<CacheEntry> {
+    if max_file_bytes == 0 {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let disk_len = metadata.len();
+    if disk_len == 0 || disk_len > max_file_bytes {
+        return None;
+    }
+
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(disk_len.min(64 * 1024) as usize);
+    file.take(max_file_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_file_bytes {
+        return None;
+    }
+
     let entry: CacheEntry = serde_json::from_slice(&bytes).ok()?;
     if entry.key.is_empty()
         || entry.key.len() > MAX_CACHE_KEY_BYTES
+        || entry.key.chars().any(char::is_control)
         || entry.category.len() > MAX_CACHE_KEY_BYTES
+        || entry.category.chars().any(char::is_control)
     {
         return None;
     }
+    if let Some(expected_hash) = entry.content_hash {
+        if hash_bytes(entry.value.as_bytes()) != expected_hash {
+            return None;
+        }
+    }
     let fallback_ms = metadata.modified().map(system_time_to_ms).unwrap_or(0);
     Some(entry.normalized(fallback_ms))
+}
+
+/// Reads and normalizes a cache entry from disk. Returns `None` if missing, invalid, or corrupt.
+pub fn read_entry(path: &Path) -> Option<CacheEntry> {
+    read_entry_with_limit(path, MAX_CACHE_ENTRY_FILE_BYTES)
 }
 
 pub(crate) fn write_entry_atomic_checked(
@@ -532,6 +566,26 @@ mod tests {
 
         fs::write(&path, r#"{"key":"","value":"x"}"#).unwrap();
         assert!(read_entry(&path).is_none());
+
+        fs::write(&path, r#"{"key":"bad\nkey","value":"{}"}"#).unwrap();
+        assert!(read_entry(&path).is_none());
+
+        fs::write(
+            &path,
+            r#"{"key":"youtube-music:track:v1:abc","value":"{}","contentHash":12345}"#,
+        )
+        .unwrap();
+        assert!(read_entry(&path).is_none());
+
+        fs::write(&path, b"").unwrap();
+        assert!(read_entry(&path).is_none());
+
+        fs::write(
+            &path,
+            r#"{"key":"youtube-music:track:v1:abc","value":"{}"}"#,
+        )
+        .unwrap();
+        assert!(read_entry_with_limit(&path, 8).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

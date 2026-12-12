@@ -15,8 +15,8 @@ use crate::{unix_millis, CommandError};
 
 use self::entry::{
     ensure_private_dir, ensure_private_file, entry_path, format_unwritable_cache_message,
-    hash_content, hash_key, infer_category, read_entry, write_bytes_atomic,
-    write_entry_atomic_checked, CacheEntry, MAX_CACHE_KEY_BYTES,
+    hash_content, hash_key, infer_category, read_entry, read_entry_with_limit, write_bytes_atomic,
+    write_entry_atomic_checked, CacheEntry, MAX_CACHE_ENTRY_FILE_BYTES, MAX_CACHE_KEY_BYTES,
 };
 use self::eviction::{plan_eviction, try_delete_path_under_stripe};
 use self::index::{CacheIndex, IndexRecord};
@@ -190,8 +190,10 @@ pub struct CacheState {
     init_lock: Mutex<()>,
     flush_lock: Mutex<()>,
     settings_lock: Mutex<()>,
+    legacy_lock: Mutex<()>,
     stripes: Vec<Mutex<()>>,
     flush_scheduled: AtomicBool,
+    shutdown_requested: AtomicBool,
 }
 
 impl Default for CacheState {
@@ -205,8 +207,10 @@ impl Default for CacheState {
             init_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
             settings_lock: Mutex::new(()),
+            legacy_lock: Mutex::new(()),
             stripes,
             flush_scheduled: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
         }
     }
 }
@@ -272,6 +276,24 @@ fn write_settings_atomic(
     })
     .map_err(|error| cache_error(format!("serialization failed: {error}")))?;
     write_bytes_atomic(settings_path, &bytes, "cache settings")
+}
+
+fn cleanup_stale_temp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("tmp") {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn is_ttl_expired(updated_at_ms: u64, ttl_ms: Option<u64>, now_ms: u64) -> bool {
@@ -427,6 +449,8 @@ impl CacheState {
         ensure_private_dir(&entries_dir)?;
         ensure_private_file(&settings_path)?;
         ensure_private_file(&CacheIndex::index_path(&root_dir))?;
+        cleanup_stale_temp_files(&root_dir);
+        cleanup_stale_temp_files(&entries_dir);
         let (max_bytes, disabled_categories) = read_settings_from_disk(&settings_path);
         let index = CacheIndex::load_or_rebuild(&root_dir, &entries_dir, unix_millis());
 
@@ -1127,7 +1151,11 @@ impl CacheState {
         Ok(())
     }
 
-    fn legacy_status_sync(legacy_root: &Path) -> Result<LegacyCacheStatus, CommandError> {
+    fn legacy_status_sync(&self, legacy_root: &Path) -> Result<LegacyCacheStatus, CommandError> {
+        let _legacy_guard = self
+            .legacy_lock
+            .lock()
+            .map_err(|_| cache_error("legacy cache lock unavailable"))?;
         let Ok(root_meta) = fs::symlink_metadata(legacy_root) else {
             return Ok(LegacyCacheStatus {
                 exists: false,
@@ -1172,16 +1200,18 @@ impl CacheState {
             let Ok(ft) = item.file_type() else {
                 continue;
             };
-            if !ft.is_file() {
+            if ft.is_symlink() || !ft.is_file() {
                 continue;
             }
             let path = item.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(meta) = item.metadata() {
-                used_bytes = used_bytes.saturating_add(meta.len());
-                entry_count += 1;
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    used_bytes = used_bytes.saturating_add(meta.len());
+                    entry_count += 1;
+                }
             }
         }
 
@@ -1198,6 +1228,10 @@ impl CacheState {
         legacy_root: &Path,
         now_ms: u64,
     ) -> Result<LegacyCacheMigrateResult, CommandError> {
+        let _legacy_guard = self
+            .legacy_lock
+            .lock()
+            .map_err(|_| cache_error("legacy cache lock unavailable"))?;
         let Ok(root_meta) = fs::symlink_metadata(legacy_root) else {
             return Ok(LegacyCacheMigrateResult {
                 imported_count: 0,
@@ -1226,17 +1260,39 @@ impl CacheState {
         }
 
         let (_, entries_dir) = self.ensure_initialized_for_root(root_dir.to_path_buf())?;
+        let (start_write_gen, start_max_bytes, start_cat_gens) =
+            self.with_inner(root_dir.to_path_buf(), |inner| {
+                let mut cats = HashMap::new();
+                for cat in ["lyrics", "translation", "track"] {
+                    cats.insert(cat.to_string(), inner.category_generation(cat));
+                }
+                (inner.write_generation, inner.max_bytes, cats)
+            })?;
+        let entry_byte_cap = if start_max_bytes > 0 {
+            MAX_CACHE_ENTRY_FILE_BYTES.min(start_max_bytes)
+        } else {
+            MAX_CACHE_ENTRY_FILE_BYTES
+        };
+
         let dir_entries = fs::read_dir(&legacy_entries_dir)
             .map_err(|error| cache_error(format!("legacy cache read failed: {error}")))?;
 
         let mut imported_count = 0usize;
         let mut skipped_count = 0usize;
 
-        for item in dir_entries.flatten() {
-            let Ok(ft) = item.file_type() else {
+        for item in dir_entries {
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(item) = item else {
+                skipped_count += 1;
                 continue;
             };
-            if !ft.is_file() {
+            let Ok(ft) = item.file_type() else {
+                skipped_count += 1;
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
                 continue;
             }
             let src_path = item.path();
@@ -1244,7 +1300,7 @@ impl CacheState {
                 continue;
             }
 
-            let Some(mut entry) = read_entry(&src_path) else {
+            let Some(mut entry) = read_entry_with_limit(&src_path, entry_byte_cap) else {
                 skipped_count += 1;
                 continue;
             };
@@ -1255,6 +1311,18 @@ impl CacheState {
                 skipped_count += 1;
                 continue;
             }
+            if serde_json::from_str::<serde::de::IgnoredAny>(&entry.value).is_err() {
+                skipped_count += 1;
+                continue;
+            }
+            let canonical_category = infer_category(&entry.key);
+            if canonical_category == "other" {
+                skipped_count += 1;
+                continue;
+            }
+            entry.category = canonical_category.to_string();
+            entry.content_hash = Some(hash_content(&entry.value));
+            let expected_cat_gen = start_cat_gens.get(&entry.category).copied().unwrap_or(0);
 
             let dest_path = entry_path(&entries_dir, &entry.key);
             let outcome = {
@@ -1265,12 +1333,18 @@ impl CacheState {
 
                 enum PreMigrateCheck {
                     Unwritable(String),
+                    ClearedDuringMigration,
                     Skip,
                     CheckExisting,
-                    Proceed { write_gen: u64, cat_gen: u64 },
+                    Proceed,
                 }
 
                 let check = self.with_inner(root_dir.to_path_buf(), |inner| {
+                    if inner.write_generation != start_write_gen
+                        || inner.category_generation(&entry.category) != expected_cat_gen
+                    {
+                        return PreMigrateCheck::ClearedDuringMigration;
+                    }
                     if inner.read_only_fallback {
                         return PreMigrateCheck::Unwritable(
                             inner
@@ -1285,14 +1359,16 @@ impl CacheState {
                     if inner.index.get(&entry.key).is_some() && dest_path.is_file() {
                         return PreMigrateCheck::CheckExisting;
                     }
-                    PreMigrateCheck::Proceed {
-                        write_gen: inner.write_generation,
-                        cat_gen: inner.category_generation(&entry.category),
-                    }
+                    PreMigrateCheck::Proceed
                 })?;
 
                 match check {
                     PreMigrateCheck::Unwritable(msg) => return Err(cache_error(msg)),
+                    PreMigrateCheck::ClearedDuringMigration => {
+                        return Err(cache_error(
+                            "Cache was cleared while migration was in progress; legacy cache was kept intact.",
+                        ));
+                    }
                     PreMigrateCheck::Skip => {
                         skipped_count += 1;
                         continue;
@@ -1307,6 +1383,13 @@ impl CacheState {
                             continue;
                         }
                         let recheck = self.with_inner(root_dir.to_path_buf(), |inner| {
+                            if inner.write_generation != start_write_gen
+                                || inner.category_generation(&entry.category) != expected_cat_gen
+                            {
+                                return Err(cache_error(
+                                    "Cache was cleared while migration was in progress; legacy cache was kept intact.",
+                                ));
+                            }
                             if inner.read_only_fallback {
                                 return Err(cache_error(
                                     inner
@@ -1315,34 +1398,28 @@ impl CacheState {
                                         .unwrap_or_else(|| "cache folder is unwritable".to_string()),
                                 ));
                             }
-                            if inner.disabled_categories.contains(&entry.category) {
-                                return Ok(None);
-                            }
-                            Ok(Some((
-                                inner.write_generation,
-                                inner.category_generation(&entry.category),
-                            )))
+                            Ok(!inner.disabled_categories.contains(&entry.category))
                         })??;
-                        let Some((write_gen, cat_gen)) = recheck else {
+                        if !recheck {
                             skipped_count += 1;
                             continue;
-                        };
+                        }
                         self.write_and_commit_entry_under_stripe(
                             root_dir,
                             &entries_dir,
                             stripe_guard,
                             &entry,
-                            (write_gen, cat_gen),
+                            (start_write_gen, expected_cat_gen),
                             now_ms,
                         )?
                     }
-                    PreMigrateCheck::Proceed { write_gen, cat_gen } => self
+                    PreMigrateCheck::Proceed => self
                         .write_and_commit_entry_under_stripe(
                             root_dir,
                             &entries_dir,
                             stripe_guard,
                             &entry,
-                            (write_gen, cat_gen),
+                            (start_write_gen, expected_cat_gen),
                             now_ms,
                         )?,
                 }
@@ -1359,9 +1436,19 @@ impl CacheState {
                             let _ =
                                 self.evict_to_budget_sync(root_dir, &entries_dir, None, now_ms)?;
                         }
+                        let _ = self.flush_index_to_disk(root_dir);
                     }
                 }
                 EntryCommitOutcome::SkippedStaleOrDisabled => {
+                    let cleared_concurrently = self.with_inner(root_dir.to_path_buf(), |inner| {
+                        inner.write_generation != start_write_gen
+                            || inner.category_generation(&entry.category) != expected_cat_gen
+                    })?;
+                    if cleared_concurrently {
+                        return Err(cache_error(
+                            "Cache was cleared while migration was in progress; legacy cache was kept intact.",
+                        ));
+                    }
                     skipped_count += 1;
                 }
                 EntryCommitOutcome::Unwritable(message) => {
@@ -1370,6 +1457,18 @@ impl CacheState {
                     ));
                 }
             }
+        }
+
+        let cleared_during_run = self.with_inner(root_dir.to_path_buf(), |inner| {
+            inner.write_generation != start_write_gen
+                || start_cat_gens.iter().any(|(cat, gen)| {
+                    !inner.disabled_categories.contains(cat) && inner.category_generation(cat) != *gen
+                })
+        })?;
+        if cleared_during_run {
+            return Err(cache_error(
+                "Cache was cleared while migration was in progress; legacy cache was kept intact.",
+            ));
         }
 
         if imported_count > 0 {
@@ -1383,7 +1482,11 @@ impl CacheState {
         })
     }
 
-    fn delete_legacy_sync(legacy_root: &Path) -> Result<bool, CommandError> {
+    fn delete_legacy_sync(&self, legacy_root: &Path) -> Result<bool, CommandError> {
+        let _legacy_guard = self
+            .legacy_lock
+            .lock()
+            .map_err(|_| cache_error("legacy cache lock unavailable"))?;
         let meta = match fs::symlink_metadata(legacy_root) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1407,12 +1510,18 @@ impl CacheState {
     }
 }
 
-/// Persists dirty cache index metadata and trims excess allocations synchronously on app exit.
+/// Signals shutdown to any active cooperative migration, waits for legacy disk work to exit its
+/// current atomic step, and flushes dirty cache index metadata synchronously on app exit.
 pub fn trim_and_flush(app: &AppHandle) {
     let Ok(root_dir) = cache_root(app) else {
         return;
     };
     let state = Arc::clone(&*app.state::<Arc<CacheState>>());
+    state.shutdown_requested.store(true, Ordering::Release);
+    // Drain any in-flight migrate (which stops on the next item) or delete before flushing exit state.
+    if let Ok(legacy_guard) = state.legacy_lock.lock() {
+        drop(legacy_guard);
+    }
     let _ = state.trim_memory_sync(&root_dir);
 }
 
@@ -1633,9 +1742,13 @@ pub async fn cache_clear(
 }
 
 #[tauri::command]
-pub async fn cache_legacy_status(app: AppHandle) -> Result<LegacyCacheStatus, CommandError> {
+pub async fn cache_legacy_status(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<CacheState>>,
+) -> Result<LegacyCacheStatus, CommandError> {
     let legacy_root = legacy_cache_root(&app)?;
-    tauri::async_runtime::spawn_blocking(move || CacheState::legacy_status_sync(&legacy_root))
+    let store = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || store.legacy_status_sync(&legacy_root))
         .await
         .map_err(|error| cache_error(format!("cache task failed: {error}")))?
 }
@@ -1656,9 +1769,13 @@ pub async fn cache_migrate_legacy(
 }
 
 #[tauri::command]
-pub async fn cache_delete_legacy(app: AppHandle) -> Result<bool, CommandError> {
+pub async fn cache_delete_legacy(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<CacheState>>,
+) -> Result<bool, CommandError> {
     let legacy_root = legacy_cache_root(&app)?;
-    tauri::async_runtime::spawn_blocking(move || CacheState::delete_legacy_sync(&legacy_root))
+    let store = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || store.delete_legacy_sync(&legacy_root))
         .await
         .map_err(|error| cache_error(format!("cache task failed: {error}")))?
 }
@@ -2184,7 +2301,8 @@ mod tests {
     fn legacy_status_is_read_only_and_reports_entries() {
         let base = temp_root("legacy-status");
         let legacy_root = base.join("data-cache-v1");
-        let missing = CacheState::legacy_status_sync(&legacy_root).unwrap();
+        let store = CacheState::default();
+        let missing = store.legacy_status_sync(&legacy_root).unwrap();
         assert_eq!(
             missing,
             LegacyCacheStatus {
@@ -2205,7 +2323,7 @@ mod tests {
         fs::write(&entry_file, entry_bytes).unwrap();
         fs::write(legacy_entries.join("ignore.tmp"), b"leftover").unwrap();
 
-        let status = CacheState::legacy_status_sync(&legacy_root).unwrap();
+        let status = store.legacy_status_sync(&legacy_root).unwrap();
         assert_eq!(
             status,
             LegacyCacheStatus {
@@ -2304,15 +2422,15 @@ mod tests {
         }
 
         // Migration is non-destructive and idempotent on repeat runs.
-        assert_eq!(CacheState::legacy_status_sync(&v1_root).unwrap().entry_count, 9);
+        assert_eq!(store.legacy_status_sync(&v1_root).unwrap().entry_count, 9);
         let repeat = store.migrate_legacy_sync(&v2_root, &v1_root, 10_200).unwrap();
         assert_eq!(repeat.imported_count, 0);
         assert_eq!(repeat.skipped_count, 9);
 
         // Independent delete removes data-cache-v1 while keeping data-cache-v2 intact.
-        assert!(CacheState::delete_legacy_sync(&v1_root).unwrap());
+        assert!(store.delete_legacy_sync(&v1_root).unwrap());
         assert!(!v1_root.exists());
-        assert!(!CacheState::delete_legacy_sync(&v1_root).unwrap());
+        assert!(!store.delete_legacy_sync(&v1_root).unwrap());
         assert_eq!(store.stats_sync(&v2_root).unwrap().entry_count, 3);
 
         let _ = fs::remove_dir_all(&base);
@@ -2350,6 +2468,142 @@ mod tests {
             .unwrap()
             .expect("recovered v2 entry must be readable");
         assert_eq!(meta.value, valid_payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_migrate_skips_oversized_and_malformed_payloads_safely() {
+        let base = temp_root("legacy-malformed-oversized");
+        let v1_root = base.join("data-cache-v1");
+        let v1_entries = v1_root.join("entries");
+        let v2_root = base.join("data-cache-v2");
+        fs::create_dir_all(&v1_entries).unwrap();
+
+        // Malformed JSON payload inside valid envelope + spoofed category.
+        fs::write(
+            entry_path(&v1_entries, "lyrics:synced:v3:malformed"),
+            serde_json::json!({
+                "key": "lyrics:synced:v3:malformed",
+                "value": "{not-valid-json",
+                "category": "track"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Valid entry larger than `max_bytes` should be skipped without OOM/error.
+        let store = CacheState::default();
+        store.set_max_bytes_sync(&v2_root, 1024, 500).unwrap();
+        let big_payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(2048));
+        fs::write(
+            entry_path(&v1_entries, "youtube-music:track:v1:oversized"),
+            serde_json::json!({
+                "key": "youtube-music:track:v1:oversized",
+                "value": big_payload
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Small valid entry with mismatched/spoofed category is canonicalized cleanly.
+        fs::write(
+            entry_path(&v1_entries, "translate:ja:small"),
+            serde_json::json!({
+                "key": "translate:ja:small",
+                "value": r#"{"lines":["こんにちは"]}"#,
+                "category": "wrong-category"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let result = store.migrate_legacy_sync(&v2_root, &v1_root, 1_000).unwrap();
+        assert_eq!(result.imported_count, 1);
+        assert_eq!(result.skipped_count, 2);
+
+        let (meta, _) = store
+            .get_entry_meta_sync(&v2_root, "translate:ja:small", 1_100, false)
+            .unwrap()
+            .expect("small valid translation migrated");
+        assert_eq!(meta.category, "translation");
+        assert!(store
+            .get_entry_meta_sync(&v2_root, "lyrics:synced:v3:malformed", 1_100, false)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_entry_meta_sync(&v2_root, "youtube-music:track:v1:oversized", 1_100, false)
+            .unwrap()
+            .is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_clear_generation_aborts_legacy_commit_cleanly() {
+        let base = temp_root("legacy-concurrent-clear");
+        let v1_root = base.join("data-cache-v1");
+        let v1_entries = v1_root.join("entries");
+        let v2_root = base.join("data-cache-v2");
+        fs::create_dir_all(&v1_entries).unwrap();
+
+        let store = CacheState::default();
+        let (_, v2_entries) = store.ensure_initialized_for_root(v2_root.clone()).unwrap();
+        let initial_gens = store
+            .with_inner(v2_root.clone(), |inner| {
+                (inner.write_generation, inner.category_generation("track"))
+            })
+            .unwrap();
+
+        // Simulate `clear_all_sync` bumping write_generation after migration pinned generations.
+        store.clear_all_sync(&v2_root).unwrap();
+
+        let key = "youtube-music:track:v1:after-clear";
+        let entry = CacheEntry::new(key.to_string(), r#"{"id":"after-clear"}"#.to_string(), None, 1_000, None);
+        let outcome = {
+            let stripe_guard = store.stripe_for(key).lock().unwrap();
+            store
+                .write_and_commit_entry_under_stripe(
+                    &v2_root,
+                    &v2_entries,
+                    stripe_guard,
+                    &entry,
+                    initial_gens,
+                    1_000,
+                )
+                .unwrap()
+        };
+        assert!(matches!(outcome, EntryCommitOutcome::SkippedStaleOrDisabled));
+        assert_eq!(store.stats_sync(&v2_root).unwrap().entry_count, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shutdown_signal_stops_migration_cleanly_and_cleans_stale_tmp_files() {
+        let base = temp_root("legacy-shutdown");
+        let v1_root = base.join("data-cache-v1");
+        let v1_entries = v1_root.join("entries");
+        let v2_root = base.join("data-cache-v2");
+        let v2_entries = v2_root.join("entries");
+        fs::create_dir_all(&v1_entries).unwrap();
+        fs::create_dir_all(&v2_entries).unwrap();
+
+        fs::write(
+            entry_path(&v1_entries, "lyrics:synced:v3:s1"),
+            serde_json::json!({ "key": "lyrics:synced:v3:s1", "value": r#"{"lines":[]}"# }).to_string(),
+        )
+        .unwrap();
+        fs::write(v2_root.join("index.bin.99.1.tmp"), b"orphan").unwrap();
+        fs::write(v2_entries.join("entry.99.2.tmp"), b"orphan").unwrap();
+
+        let store = CacheState::default();
+        store.shutdown_requested.store(true, Ordering::Release);
+        let result = store.migrate_legacy_sync(&v2_root, &v1_root, 1_000).unwrap();
+        assert_eq!(result.imported_count, 0, "shutdown signal halts migration cleanly");
+        assert!(v1_root.exists(), "v1 remains untouched on shutdown stop");
+        assert!(!v2_root.join("index.bin.99.1.tmp").exists(), "cold init cleans stale root .tmp files");
+        assert!(!v2_entries.join("entry.99.2.tmp").exists(), "cold init cleans stale entry .tmp files");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -2533,7 +2533,12 @@ export class YouTubeMusicDataSource extends DataSource {
   private async persistCompletePlaylistSnapshot(
     playlist: Playlist | string,
     tracks: Track[],
-    options: { expectedEpoch?: number; cacheKey?: string; allowDuringActiveMutation?: boolean } = {},
+    options: {
+      expectedEpoch?: number;
+      cacheKey?: string;
+      allowDuringActiveMutation?: boolean;
+      syncLibraryCache?: boolean;
+    } = {},
   ): Promise<boolean> {
     const playlistId = typeof playlist === "string" ? playlist : playlist.id;
     const cacheKey = options.cacheKey ?? this.getPlaylistTrackCacheKey(playlistId);
@@ -2553,6 +2558,12 @@ export class YouTubeMusicDataSource extends DataSource {
     if (typeof playlist !== "string") {
       reconcilePlaylistTrackMembership(playlist, deduped);
     }
+    if (changed && category === "liked-songs" && options.syncLibraryCache !== false) {
+      await this.updateCachedLibrary((cachedLibrary) => ({
+        ...cachedLibrary,
+        likedSongs: deduped,
+      }), { allowDuringActiveMutation: options.allowDuringActiveMutation });
+    }
     return changed;
   }
 
@@ -2567,6 +2578,12 @@ export class YouTubeMusicDataSource extends DataSource {
     }
     const removed = await this.store.removeKey(cacheKey);
     reconcilePlaylistTrackMembership(playlist, []);
+    if (category === "liked-songs") {
+      await this.updateCachedLibrary((cachedLibrary) => ({
+        ...cachedLibrary,
+        likedSongs: [],
+      }));
+    }
     if (removed) {
       emitCacheInvalidation({ type: "playlist", playlistId: playlist.id }, "refresh");
       if (category === "liked-songs") {
@@ -3962,6 +3979,7 @@ export class YouTubeMusicDataSource extends DataSource {
       await this.persistCompletePlaylistSnapshot(
         LIKED_SONGS_PLAYLIST_ID,
         likedSongsResult.tracks,
+        { syncLibraryCache: false },
       );
     }
 
@@ -4217,6 +4235,16 @@ export class YouTubeMusicDataSource extends DataSource {
       store: this.store,
       forceRefresh: options?.forceRefresh,
       onFreshness: options?.onFreshness,
+      isValid: (page) => Boolean(page.artist?.name),
+      shouldPersist: (page) =>
+        Boolean(
+          page.artist?.name
+          && (page.allSongs.length > 0
+            || page.popularSongs.length > 0
+            || page.releases.length > 0
+            || page.playlists.length > 0
+            || page.artist.artworkUrl),
+        ),
       fetchFresh: () => this.fetchArtistFresh(artistId),
       onUpdate: onUpdate
         ? (updated) => onUpdate(this.applyArtistSubscriptionOverride(artistId, updated))
@@ -4631,6 +4659,16 @@ export class YouTubeMusicDataSource extends DataSource {
           && this.accountEpoch === startAccountEpoch
         ) {
           await this.clearVerifiedEmptyPlaylist(playlist, cacheKey, startEpoch);
+        } else if (
+          category === "liked-songs"
+          && freshResult.tracks.length > 0
+          && this.accountEpoch === startAccountEpoch
+          && this.store.isKeyEpochCurrent(cacheKey, startEpoch, category)
+        ) {
+          await this.updateCachedLibrary((cachedLibrary) => ({
+            ...cachedLibrary,
+            likedSongs: this.uniqueById(freshResult.tracks),
+          }));
         }
         return freshResult.tracks;
       },
@@ -5724,7 +5762,11 @@ export class YouTubeMusicDataSource extends DataSource {
             await this.persistCompletePlaylistSnapshot(
               LIKED_SONGS_PLAYLIST_ID,
               updatedLiked,
-              { cacheKey: likedSongsCacheKey, allowDuringActiveMutation: true },
+              {
+                cacheKey: likedSongsCacheKey,
+                allowDuringActiveMutation: true,
+                syncLibraryCache: false,
+              },
             );
           } else {
             await this.store.removeKey(likedSongsCacheKey);
@@ -5767,8 +5809,14 @@ export class YouTubeMusicDataSource extends DataSource {
       return await fetchWithCachePolicy<Track>({
         cacheKey,
         category: "track",
+        store: this.store,
         isValid: (track) => Boolean(track.artworkUrl),
-        shouldPersist: (track) => Boolean(track.title),
+        shouldPersist: (track) =>
+          Boolean(
+            track.title
+            && track.title !== `Track (${track.id})`
+            && (track.artist !== "Unknown artist" || track.artworkUrl),
+          ),
         fetchFresh: () => this.fetchTrackFresh(trackId),
         onBackgroundError: (error) => {
           logInternalWarn("YouTubeMusicDataSource.getTrack background refresh failed", {
@@ -5778,7 +5826,7 @@ export class YouTubeMusicDataSource extends DataSource {
         },
       });
     } catch (error) {
-      const retained = await getCachedJson<Track>(cacheKey, {
+      const retained = await this.store.getJson<Track>(cacheKey, {
         category: "track",
         allowRetentionExpiredFallback: true,
       });
@@ -6337,16 +6385,40 @@ export class YouTubeMusicDataSource extends DataSource {
     return undefined;
   }
 
-  private async fetchTrackFresh(trackId: string): Promise<Track> {
+  protected async fetchTrackFresh(trackId: string): Promise<Track> {
     logInternalInfo("YouTubeMusicDataSource.getTrack start", { trackId });
     const yt = await this.getMusicClient();
     const info = await yt.getBasicInfo(trackId);
-    const basic = (info as any).basic_info;
+    const typedInfo = info as {
+      playability_status?: { status?: string; reason?: string };
+      basic_info?: {
+        id?: string;
+        title?: string;
+        author?: string;
+        channel_id?: string;
+        duration?: number;
+        thumbnail?: Array<{ url?: string; width?: number; height?: number }>;
+      };
+    };
+    const basic = typedInfo.basic_info;
+    const playabilityStatus = typedInfo.playability_status?.status;
+    if (
+      !basic?.title
+      || (playabilityStatus
+        && playabilityStatus !== "OK"
+        && playabilityStatus !== "LIVE_STREAM_OFFLINE"
+        && !basic.author)
+    ) {
+      throw new Error(
+        typedInfo.playability_status?.reason
+          || `YouTube Music returned unavailable track metadata (${playabilityStatus ?? "empty"}).`,
+      );
+    }
     const artwork = selectArtworkUrl(basic?.thumbnail);
     const track: Track = {
       id: basic?.id ?? trackId,
       source: "youtube",
-      title: basic?.title ?? `Track (${trackId})`,
+      title: basic.title,
       artist: basic?.author ?? "Unknown artist",
       artists: basic?.channel_id && basic?.author
         ? [{ id: basic.channel_id, name: basic.author }]

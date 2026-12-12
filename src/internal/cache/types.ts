@@ -105,3 +105,14 @@ export interface CacheInvalidationEvent {
   reason: "mutation" | "refresh" | "clear" | "account-switch" | "privacy";
   timestampMs: number;
 }
+
+export interface LegacyCacheStatus {
+  exists: boolean;
+  usedBytes: number;
+  entryCount: number;
+}
+
+export interface LegacyCacheMigrateResult {
+  importedCount: number;
+  skippedCount: number;
+}

@@ -546,6 +546,9 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
           });
         } else if (!page.hasMore) {
           playlistResumeMemoryStore.delete(loadingPlaylistId, requestScope);
+          if (isLikedSongsId(loadingPlaylistId, playlist.kind)) {
+            libraryController.syncLikedSongsSnapshot(nextTracks, { replace: true });
+          }
         }
       }
     } catch {
@@ -617,6 +620,9 @@ export function PlaylistView({ playlist, playerController, libraryController }: 
               });
             } else if (!more) {
               playlistResumeMemoryStore.delete(loadingPlaylistId, requestScope);
+              if (isLikedSongsId(loadingPlaylistId, playlist.kind)) {
+                libraryController.syncLikedSongsSnapshot(collected, { replace: true });
+              }
             }
           }
         },

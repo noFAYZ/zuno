@@ -115,6 +115,7 @@ export { GlobalIcon } from "@solar-icons/react/linear/global";
 export { Logout2Icon as LogoutIcon } from "@solar-icons/react/linear/logout-2";
 export { KeyIcon } from "@solar-icons/react/linear/key";
 export { BugIcon } from "@solar-icons/react/linear/bug";
+export { InfoCircleIcon as InfoIcon } from "@solar-icons/react/linear/info-circle";
 export { ClockCircleIcon as ClockIcon } from "@solar-icons/react/linear/clock-circle";
 export { SpeedometerMaxIcon as SpeedIcon } from "@solar-icons/react/linear/speedometer-max";
 export { Tuning2Icon as EqualizerIcon } from "@solar-icons/react/linear/tuning-2";

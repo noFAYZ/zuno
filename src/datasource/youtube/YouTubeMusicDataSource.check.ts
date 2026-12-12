@@ -234,6 +234,7 @@ class TestableDataSource extends YouTubeMusicDataSource {
   private readonly fetchArtistFreshImpl?: (artistId: string) => Promise<ArtistPage>;
   private readonly fetchBrowsePageFreshImpl?: (target: BrowseTarget) => Promise<BrowsePage>;
   private readonly fetchSyncedLyricsImpl?: (track: Track) => Promise<Lyrics>;
+  private readonly fetchTrackFreshImpl?: (trackId: string) => Promise<Track>;
 
   constructor(
     store: CacheStore,
@@ -248,6 +249,7 @@ class TestableDataSource extends YouTubeMusicDataSource {
       fetchArtistFresh?: (artistId: string) => Promise<ArtistPage>;
       fetchBrowsePageFresh?: (target: BrowseTarget) => Promise<BrowsePage>;
       fetchSyncedLyrics?: (track: Track) => Promise<Lyrics>;
+      fetchTrackFresh?: (trackId: string) => Promise<Track>;
     } = {},
   ) {
     super({
@@ -261,6 +263,7 @@ class TestableDataSource extends YouTubeMusicDataSource {
     this.fetchArtistFreshImpl = options.fetchArtistFresh;
     this.fetchBrowsePageFreshImpl = options.fetchBrowsePageFresh;
     this.fetchSyncedLyricsImpl = options.fetchSyncedLyrics;
+    this.fetchTrackFreshImpl = options.fetchTrackFresh;
   }
 
   protected override async ensureAccountContext(): Promise<void> {}
@@ -319,6 +322,11 @@ class TestableDataSource extends YouTubeMusicDataSource {
   protected override async fetchSyncedLyrics(track: Track): Promise<Lyrics> {
     if (this.fetchSyncedLyricsImpl) return this.fetchSyncedLyricsImpl(track);
     return super.fetchSyncedLyrics(track);
+  }
+
+  protected override async fetchTrackFresh(trackId: string): Promise<Track> {
+    if (this.fetchTrackFreshImpl) return this.fetchTrackFreshImpl(trackId);
+    return super.fetchTrackFresh(trackId);
   }
 
   async callLoadLibrarySectionResult(
@@ -1346,6 +1354,135 @@ const makeTrack = (id: string, playlistItemId?: string): Track => ({
   equal(pageA.tracks.length, 2, "concurrent caller A receives full tracks");
   equal(pageB.tracks.length, 2, "concurrent caller B receives full tracks");
   equal(desc, "Synced description", "concurrent description reuses the same raw playlist response");
+}
+
+// 13. Cache-boundary media safety: stub/unavailable responses never overwrite healthy cache,
+// and non-ASCII localized titles round-trip cleanly.
+{
+  let now = 1_900_000_000_000;
+  const mem = createMemoryBackend(() => now);
+  const store = new CacheStore(mem.backend, () => now, { registerWithGlobalTrim: false });
+
+  let returnStub = false;
+  const boundaryDs = new TestableDataSource(
+    store,
+    async () => buildMockPages([[]])(),
+    {
+      fetchTrackFresh: async (trackId) => {
+        if (returnStub) {
+          return {
+            id: trackId,
+            source: "youtube",
+            title: `Track (${trackId})`,
+            artist: "Unknown artist",
+          };
+        }
+        return {
+          id: trackId,
+          source: "youtube",
+          title: "夜に駆ける (Racing into the Night) ♪",
+          artist: "YOASOBI",
+          artworkUrl: "https://cdn/yoasobi.jpg",
+        };
+      },
+      fetchArtistFresh: async (artistId) => {
+        if (returnStub) {
+          return {
+            artist: { id: artistId, name: "" },
+            popularSongs: [],
+            allSongs: [],
+            releases: [],
+            playlists: [],
+          };
+        }
+        return {
+          artist: { id: artistId, name: "米津玄師", artworkUrl: "https://cdn/kenshi.jpg" },
+          popularSongs: [makeTrack("vidKenshi01")],
+          allSongs: [makeTrack("vidKenshi01")],
+          releases: [],
+          playlists: [],
+        };
+      },
+    },
+  );
+  boundaryDs.setAccountState("slotA", 0);
+
+  const healthyTrack = await boundaryDs.getTrack("vidYoasobi1");
+  equal(healthyTrack.title, "夜に駆ける (Racing into the Night) ♪", "non-ASCII track round-trips");
+  const healthyArtist = await boundaryDs.getArtist("UC_KENSHI");
+  equal(healthyArtist.artist.name, "米津玄師", "non-ASCII artist round-trips");
+
+  // Advance past retention TTL so foreground fetch runs and returns stub metadata.
+  returnStub = true;
+  now += 91 * 24 * 60 * 60 * 1000;
+
+  await boundaryDs.getTrack("vidYoasobi1");
+  const persistedTrack = await store.getJson<Track>("youtube-music:track:v1:vidYoasobi1", {
+    category: "track",
+    allowRetentionExpiredFallback: true,
+  });
+  equal(
+    persistedTrack?.title,
+    "夜に駆ける (Racing into the Night) ♪",
+    "stub track metadata does NOT overwrite healthy cached track",
+  );
+
+  await boundaryDs.getArtist("UC_KENSHI");
+  const persistedArtist = await store.getJson<ArtistPage>(
+    `${boundaryDs.getScopePrefix()}youtube-music:artist:v10:UC_KENSHI`,
+    { category: "artist", allowRetentionExpiredFallback: true },
+  );
+  equal(
+    persistedArtist?.artist.name,
+    "米津玄師",
+    "empty stub artist page does NOT overwrite healthy cached artist",
+  );
+}
+
+// 14. Refreshing Liked Songs (`LM`) directly syncs cached `library.likedSongs` on disk.
+{
+  const mem = createMemoryBackend(() => 9_000_000);
+  const store = new CacheStore(mem.backend, () => 9_000_000, { registerWithGlobalTrim: false });
+  const oldLiked = makeTrack("vid_old_lk1");
+
+  const mockPage = buildMockPages([["vid_rem_lk2", "vid_old_lk1"]]);
+  const ds = new TestableDataSource(store, async () => mockPage());
+  setLiveCookie("cookie-lm-sync");
+  ds.setAccountState("slotA", 0);
+
+  const libKey = `${ds.getScopePrefix()}youtube-music:library:v11`;
+  await store.setJson<LibrarySnapshot>(
+    libKey,
+    {
+      account: { name: "User A" },
+      albums: [],
+      artists: [],
+      playlists: [],
+      likedSongsPlaylist: { id: "LM", title: "Liked Songs", owner: "YouTube Music", kind: "liked-songs" },
+      likedSongs: [oldLiked],
+      librarySongs: [],
+      recentlyPlayed: [],
+    },
+    { category: "library" },
+  );
+
+  const refreshed = await ds.getPlaylistTrackPage(
+    { id: "LM", title: "Liked Songs", owner: "YouTube Music", kind: "liked-songs" },
+    undefined,
+    undefined,
+    { forceRefresh: true },
+  );
+  equal(
+    refreshed.tracks.map((t: Track) => t.id).join(","),
+    "vid_rem_lk2,vid_old_lk1",
+    "returns remote liked tracks",
+  );
+  const syncedLib = await store.getJson<LibrarySnapshot>(libKey, { category: "library" });
+  equal(
+    syncedLib?.likedSongs.map((t) => t.id).join(","),
+    "vid_rem_lk2,vid_old_lk1",
+    "refreshing LM updates cached library.likedSongs on disk",
+  );
 }
 
 clearCacheInvalidationListeners();

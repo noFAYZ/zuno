@@ -137,6 +137,20 @@ export function getArtworkMaxBlobBytes(): number {
   return maxBlobBytes;
 }
 
+export function getArtworkCacheStats(): {
+  entryCount: number;
+  blobCount: number;
+  blobBytes: number;
+  maxBlobBytes: number;
+} {
+  return {
+    entryCount: resolved.size,
+    blobCount: ownedBlobBytes.size,
+    blobBytes: totalBlobBytes,
+    maxBlobBytes,
+  };
+}
+
 export function setArtworkMaxBlobBytes(bytes: number): void {
   if (!Number.isFinite(bytes)) return;
   maxBlobBytes = Math.max(MIN_BLOB_BYTES, Math.floor(bytes));

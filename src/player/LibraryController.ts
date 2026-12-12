@@ -804,6 +804,81 @@ export class LibraryController {
     }
   }
 
+  private isLikedPlaylist(playlist: Playlist): boolean {
+    return playlist.kind === "liked-songs" || playlist.id.replace(/^VL/, "") === "LM";
+  }
+
+  /**
+   * Keeps `library.likedSongs` in sync when the user views or refreshes the Liked Songs (`LM`)
+   * playlist directly, so songs liked or unliked on another device update heart state immediately
+   * without waiting for a full library sync.
+   */
+  syncLikedSongsSnapshot(
+    tracks: readonly Track[],
+    options: { replace: boolean },
+  ): void {
+    const currentLibrary = this.state.library;
+    if (!currentLibrary) return;
+
+    const remoteTracks: Track[] = [];
+    const seen = new Set<string>();
+    for (const track of tracks) {
+      if (track.source === "local" || seen.has(track.id)) continue;
+      seen.add(track.id);
+      remoteTracks.push(track);
+    }
+
+    const existingLikedIds = new Set(currentLibrary.likedSongs.map((track) => track.id));
+    let merged = options.replace
+      ? remoteTracks
+      : [
+          ...remoteTracks,
+          ...currentLibrary.likedSongs.filter((track) => !seen.has(track.id)),
+        ];
+
+    // Preserve any in-flight optimistic toggle on this device until `setTrackRating` settles.
+    if (this.state.pendingLikeTrackIds.size > 0) {
+      const mergedIds = new Set(merged.map((track) => track.id));
+      for (const pendingId of this.state.pendingLikeTrackIds) {
+        const shouldBeLiked = existingLikedIds.has(pendingId);
+        if (shouldBeLiked && !mergedIds.has(pendingId)) {
+          const pendingTrack = currentLibrary.likedSongs.find((track) => track.id === pendingId);
+          if (pendingTrack) {
+            merged = [pendingTrack, ...merged];
+            mergedIds.add(pendingId);
+          }
+        } else if (!shouldBeLiked && mergedIds.has(pendingId)) {
+          merged = merged.filter((track) => track.id !== pendingId);
+          mergedIds.delete(pendingId);
+        }
+      }
+    }
+
+    let dislikedChanged = false;
+    if (this.dislikedTrackIds.size > 0) {
+      for (const track of merged) {
+        if (this.dislikedTrackIds.delete(track.id)) {
+          dislikedChanged = true;
+        }
+      }
+      if (dislikedChanged) {
+        this.persistDislikedTrackIds();
+      }
+    }
+
+    const unchanged =
+      merged.length === currentLibrary.likedSongs.length
+      && merged.every((track, index) => track.id === currentLibrary.likedSongs[index]?.id);
+    if (unchanged) return;
+
+    this.setState({
+      library: {
+        ...currentLibrary,
+        likedSongs: merged,
+      },
+    });
+  }
+
   async getPlaylistTracks(
     playlist: Playlist,
     onUpdate?: (tracks: Track[]) => void,
@@ -815,14 +890,24 @@ export class LibraryController {
       return page.tracks;
     }
 
+    const capturedAccountGen = this.accountGeneration;
+    const isLiked = this.isLikedPlaylist(playlist);
     const localTracks = getLocalTracksForPlaylist(playlist);
     const mergeLocalTracks = (tracks: Track[]): Track[] => [...tracks, ...localTracks];
     if (!this.dataSource.getPlaylistTracks) return localTracks;
     const tracks = await this.dataSource.getPlaylistTracks(
       playlist,
-      (updatedTracks) => onUpdate?.(mergeLocalTracks(updatedTracks)),
+      (updatedTracks) => {
+        if (isLiked && this.accountGeneration === capturedAccountGen) {
+          this.syncLikedSongsSnapshot(updatedTracks, { replace: true });
+        }
+        onUpdate?.(mergeLocalTracks(updatedTracks));
+      },
       options,
     );
+    if (isLiked && this.accountGeneration === capturedAccountGen) {
+      this.syncLikedSongsSnapshot(tracks, { replace: true });
+    }
     return mergeLocalTracks(tracks);
   }
 
@@ -839,6 +924,8 @@ export class LibraryController {
       return page;
     }
 
+    const capturedAccountGen = this.accountGeneration;
+    const isLiked = this.isLikedPlaylist(playlist);
     const localTracks = pageKey ? [] : getLocalTracksForPlaylist(playlist);
     const mergeLocalTracks = (page: TrackPage): TrackPage => ({
       ...page,
@@ -849,6 +936,9 @@ export class LibraryController {
       const tracks = pageKey
         ? []
         : await this.dataSource.getPlaylistTracks?.(playlist, undefined, options) ?? [];
+      if (isLiked && !pageKey && this.accountGeneration === capturedAccountGen) {
+        this.syncLikedSongsSnapshot(tracks, { replace: true });
+      }
       const page = mergeLocalTracks({ tracks, hasMore: false });
       if (page.tracks.length > 0) onUpdate?.(page);
       return page;
@@ -857,10 +947,20 @@ export class LibraryController {
       playlist,
       pageKey,
       (updatedPage) => {
+        if (isLiked && this.accountGeneration === capturedAccountGen) {
+          this.syncLikedSongsSnapshot(updatedPage.tracks, {
+            replace: !pageKey && !updatedPage.hasMore,
+          });
+        }
         onUpdate?.(pageKey ? updatedPage : mergeLocalTracks(updatedPage));
       },
       options,
     );
+    if (isLiked && this.accountGeneration === capturedAccountGen) {
+      this.syncLikedSongsSnapshot(page.tracks, {
+        replace: !pageKey && !page.hasMore,
+      });
+    }
     return pageKey ? page : mergeLocalTracks(page);
   }
 
