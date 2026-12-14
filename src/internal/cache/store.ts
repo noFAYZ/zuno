@@ -334,7 +334,7 @@ export class CacheStore {
       }
     }
 
-    const readCategoryEpoch = this.categoryEpochs.get(category) ?? 0;
+    const readEpoch = this.getKeyEpoch(key, category);
 
     try {
       // Non-destructive read keeps expired payloads intact for offline / stale-if-error fallback.
@@ -342,7 +342,9 @@ export class CacheStore {
       if (
         !meta
         || this.disabledCategories.has(category)
-        || (this.categoryEpochs.get(category) ?? 0) !== readCategoryEpoch
+        || (options.allowDuringActiveMutation
+          ? this.getKeyEpoch(key, category) !== readEpoch
+          : !this.isKeyEpochCurrent(key, readEpoch, category))
       ) {
         return {
           value: null,

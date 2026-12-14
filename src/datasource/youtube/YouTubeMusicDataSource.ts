@@ -4621,7 +4621,10 @@ export class YouTubeMusicDataSource extends DataSource {
     options: { allowDuringActiveMutation?: boolean } = {},
   ): Promise<void> {
     const libraryCacheKey = this.getLibraryCacheKey();
-    const cached = await this.store.getJson<LibrarySnapshot>(libraryCacheKey, { category: "library" });
+    const cached = await this.store.getJson<LibrarySnapshot>(libraryCacheKey, {
+      category: "library",
+      allowDuringActiveMutation: options.allowDuringActiveMutation,
+    });
     if (!cached) return;
     const updated = transform(cached);
     if (!updated) return;
@@ -5517,28 +5520,28 @@ export class YouTubeMusicDataSource extends DataSource {
       throw new Error("Sign in to YouTube Music to update your library.");
     }
     const endLibraryMutation = this.store.beginKeyMutation(this.getLibraryCacheKey());
-    const client = await this.getMusicClient();
     const playlistId = playlist.id.startsWith("VL") ? playlist.id.slice(2) : playlist.id;
     try {
-      const directResponse = await this.executePlaylistLibraryLikeCommand(client, playlistId, saved);
-      if (directResponse.success === false) {
-        throw new Error(`Playlist library update returned HTTP ${directResponse.status_code}.`);
+      const client = await this.getMusicClient();
+      try {
+        const directResponse = await this.executePlaylistLibraryLikeCommand(client, playlistId, saved);
+        if (directResponse.success === false) {
+          throw new Error(`Playlist library update returned HTTP ${directResponse.status_code}.`);
+        }
+        logInternalInfo("YouTubeMusicDataSource.setPlaylistSaved direct like command", {
+          playlistId,
+          saved,
+        });
+        await this.finishPlaylistSavedMutation(endLibraryMutation, playlist, saved);
+        return;
+      } catch (directError) {
+        logInternalWarn("YouTubeMusicDataSource.setPlaylistSaved direct like command failed", {
+          playlistId,
+          saved,
+          error: directError instanceof Error ? directError.message : String(directError),
+        });
       }
-      logInternalInfo("YouTubeMusicDataSource.setPlaylistSaved direct like command", {
-        playlistId,
-        saved,
-      });
-      await this.finishPlaylistSavedMutation(endLibraryMutation, playlist, saved);
-      return;
-    } catch (directError) {
-      logInternalWarn("YouTubeMusicDataSource.setPlaylistSaved direct like command failed", {
-        playlistId,
-        saved,
-        error: directError instanceof Error ? directError.message : String(directError),
-      });
-    }
 
-    try {
       const browseIds = [...new Set([playlist.id, playlistId, `VL${playlistId}`])];
 
       for (const browseId of browseIds) {
@@ -5753,7 +5756,10 @@ export class YouTubeMusicDataSource extends DataSource {
             ? this.uniqueById([track, ...cachedLibrary.likedSongs])
             : cachedLibrary.likedSongs.filter((item) => item.id !== track.id),
         }), { allowDuringActiveMutation: true });
-        const cachedLikedSongs = await this.store.getJson<Track[]>(likedSongsCacheKey, { category: "liked-songs" });
+        const cachedLikedSongs = await this.store.getJson<Track[]>(likedSongsCacheKey, {
+          category: "liked-songs",
+          allowDuringActiveMutation: true,
+        });
         if (cachedLikedSongs) {
           const updatedLiked = liked
             ? this.uniqueById([track, ...cachedLikedSongs])

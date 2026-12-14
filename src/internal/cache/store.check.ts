@@ -237,6 +237,29 @@ async function main() {
   equal(raceReadResult.status, "miss", "deferred read after privacy disable must miss");
   equal(raceReadResult.value, null, "deferred read after privacy disable must not return payload");
 
+  // A key invalidation while getMeta is pending must fence the late result too.
+  const deferredKey = "youtube-music:track:v1:deferred-key-invalidation";
+  await raceStore.setJson(deferredKey, { id: "before-clear" });
+  await raceStore.trimMemory({ aggressive: true });
+  let releaseKeyRead!: () => void;
+  const keyReadWait = new Promise<void>((r) => {
+    releaseKeyRead = r;
+  });
+  const originalGetMeta = gatedBackend.getMeta.bind(gatedBackend);
+  gatedBackend.getMeta = async (key, allowExpired) => {
+    const snapshot = await originalGetMeta(key, allowExpired);
+    if (key === deferredKey) await keyReadWait;
+    return snapshot;
+  };
+  const pendingKeyRead = raceStore.getEntryWithMeta(deferredKey);
+  await Promise.resolve();
+  await raceStore.removeKey(deferredKey);
+  releaseKeyRead();
+  const keyReadResult = await pendingKeyRead;
+  equal(keyReadResult.status, "miss", "deferred read after key invalidation must miss");
+  equal(keyReadResult.value, null, "deferred read after key invalidation must not return payload");
+  gatedBackend.getMeta = originalGetMeta;
+
   // 6. Unwritable disk fallback keeps entries in session RAM and stops spamming backend.set.
   let diskWriteCalls = 0;
   const unwritableMessage = "Zuno cannot write to cache folder \"/tmp/zuno-readonly\".";

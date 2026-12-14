@@ -65,6 +65,7 @@ export interface CacheReadOptions {
   forceRefresh?: boolean;
   allowStale?: boolean;
   allowRetentionExpiredFallback?: boolean;
+  allowDuringActiveMutation?: boolean;
 }
 
 export interface CacheWriteOptions {
