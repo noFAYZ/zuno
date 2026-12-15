@@ -3977,6 +3977,7 @@ async fn fill_media_buffer(
             "[internal][tauri][info] fill_media_buffer superseded before start track_id={}",
             track_id
         );
+        fail(&buffer);
         return;
     }
 
@@ -4092,6 +4093,7 @@ async fn fill_media_buffer(
                         "[internal][tauri][info] fill_media_buffer superseded, skipping fallback track_id={}",
                         track_id
                     );
+                    fail(&buffer);
                     return;
                 }
                 /*
@@ -5800,5 +5802,30 @@ mod tests {
         assert!(error_page.contains("text=\"{\\\"error\\\":\\\"forbidden\\\"}\""));
 
         assert_eq!(bytes_preview(&[]), "0 bytes, starts hex= text=\"\"");
+    }
+
+    #[test]
+    fn superseded_fill_fails_buffer_so_reader_returns_eof_immediately() {
+        let slot_index = 1;
+        let first = LOAD_GENERATION[slot_index].fetch_add(1, Ordering::SeqCst) + 1;
+        LOAD_GENERATION[slot_index].fetch_add(1, Ordering::SeqCst);
+
+        let buffer = Arc::new(Mutex::new(MediaBuffer::pending(1024, 1)));
+        let mut reader = BufferReader::new(Arc::clone(&buffer));
+
+        tauri::async_runtime::block_on(super::fill_media_buffer(
+            "https://example.invalid/audio".to_string(),
+            "superseded-track".to_string(),
+            None,
+            "audio/webm; codecs=\"opus\"".to_string(),
+            Arc::clone(&buffer),
+            vec![(0, 1023)],
+            Some((slot_index, first)),
+        ));
+
+        assert!(buffer.lock().expect("buffer lock").failed);
+        let mut out = [0_u8; 16];
+        let read = reader.read(&mut out).expect("failed buffer reports EOF immediately");
+        assert_eq!(read, 0);
     }
 }
