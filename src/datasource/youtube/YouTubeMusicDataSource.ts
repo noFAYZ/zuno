@@ -494,6 +494,7 @@ export class YouTubeMusicDataSource extends DataSource {
   private lastSyncedScope: string | null = null;
   private resolvedChannelKeyOverride: string | null = null;
   private accountContextResolved = false;
+  private accountContextPromise: Promise<void> | null = null;
   protected accountEpoch = 0;
   private libraryRefreshEpoch: number | null = null;
   private libraryRefreshPromise: Promise<LibrarySnapshot> | null = null;
@@ -911,22 +912,29 @@ export class YouTubeMusicDataSource extends DataSource {
   protected async ensureAccountContext(): Promise<void> {
     await ensureLegacyCacheMigrated();
     if (this.accountContextResolved) return;
-    this.accountContextResolved = true;
-
-    const accounts = await invoke<StoredGoogleAccount[]>("list_youtube_music_accounts")
-      .catch(() => [] as StoredGoogleAccount[]);
-    const active = accounts.find((account) => account.isActive) ?? null;
-    this.activeSlotId = active?.slotId ?? null;
-
-    if (
-      this.activeSlotId
-      && this.musicAccountIndex === 0
-      && !this.musicOnBehalfOfUser
-      && !this.musicSerializedDelegationContext
-    ) {
-      await this.restoreResolvedChannelHint(this.activeSlotId);
+    if (!this.accountContextPromise) {
+      this.accountContextPromise = (async () => {
+        const accounts = await invoke<StoredGoogleAccount[]>("list_youtube_music_accounts")
+          .catch(() => [] as StoredGoogleAccount[]);
+        const active = accounts.find((account) => account.isActive) ?? null;
+        if (!this.accountContextResolved) {
+          this.activeSlotId = active?.slotId ?? null;
+          if (
+            this.activeSlotId
+            && this.musicAccountIndex === 0
+            && !this.musicOnBehalfOfUser
+            && !this.musicSerializedDelegationContext
+          ) {
+            await this.restoreResolvedChannelHint(this.activeSlotId);
+          }
+          this.syncMembershipAndScope();
+          this.accountContextResolved = true;
+        }
+      })().finally(() => {
+        this.accountContextPromise = null;
+      });
     }
-    this.syncMembershipAndScope();
+    await this.accountContextPromise;
   }
 
   private resetMusicSessionSelection(): void {
@@ -2408,6 +2416,24 @@ export class YouTubeMusicDataSource extends DataSource {
     await new Promise<void>((resolve) => globalThis.setTimeout(resolve, delayMs));
   }
 
+  protected async isSignedInSessionRejected(): Promise<boolean> {
+    if (!this.musicCookie) return false;
+    return youtubeRequestGuard.dedupe(`ytm-session-auth-check:${this.accountEpoch}`, async () => {
+      try {
+        const client = await this.getWebClient();
+        const accountItems = await client.account.getInfo(true) as unknown[];
+        if (Array.isArray(accountItems) && accountItems.length === 0) {
+          logInternalWarn("YouTubeMusicDataSource.isSignedInSessionRejected signed-out stub");
+          notifyAuthRejected();
+          return true;
+        }
+      } catch {
+        // Network/client error does not prove auth expired; fall back to normal retries.
+      }
+      return false;
+    });
+  }
+
   private async collectPlaylistTracksWithEmptyRetries(
     client: Innertube,
     playlistId: string,
@@ -2441,6 +2467,15 @@ export class YouTubeMusicDataSource extends DataSource {
 
       const fallbackTracks = await this.collectAllTracks(client, response);
       if (fallbackTracks.length > 0) return { tracks: fallbackTracks, complete: true };
+
+      // A stale session cookie causes YouTube to return an empty stub (even with valid browse
+      // structure on VLLM) without a "sign in" banner. Verify auth before retrying or treating
+      // the playlist as genuinely empty and clearing its cache.
+      if (attempt === 0 && await this.isSignedInSessionRejected()) {
+        throw new YouTubeMusicAuthError(
+          `YouTube Music session is no longer authenticated while reading playlist ${playlistId}.`,
+        );
+      }
 
       logInternalWarn("YouTubeMusicDataSource.collectPlaylistTracksWithEmptyRetries retrying empty response", {
         playlistId,

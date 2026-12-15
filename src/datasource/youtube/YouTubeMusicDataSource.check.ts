@@ -15,6 +15,7 @@ import type {
   Track,
 } from "../types";
 import type { DataSourceFreshnessInfo } from "../DataSource";
+import { AuthExpiredError } from "../DataSource";
 import {
   type CacheBackend,
   type CacheEntryMeta,
@@ -235,6 +236,7 @@ class TestableDataSource extends YouTubeMusicDataSource {
   private readonly fetchBrowsePageFreshImpl?: (target: BrowseTarget) => Promise<BrowsePage>;
   private readonly fetchSyncedLyricsImpl?: (track: Track) => Promise<Lyrics>;
   private readonly fetchTrackFreshImpl?: (trackId: string) => Promise<Track>;
+  private readonly isSignedInSessionRejectedImpl?: () => Promise<boolean>;
 
   constructor(
     store: CacheStore,
@@ -250,6 +252,7 @@ class TestableDataSource extends YouTubeMusicDataSource {
       fetchBrowsePageFresh?: (target: BrowseTarget) => Promise<BrowsePage>;
       fetchSyncedLyrics?: (track: Track) => Promise<Lyrics>;
       fetchTrackFresh?: (trackId: string) => Promise<Track>;
+      isSignedInSessionRejected?: () => Promise<boolean>;
     } = {},
   ) {
     super({
@@ -264,6 +267,7 @@ class TestableDataSource extends YouTubeMusicDataSource {
     this.fetchBrowsePageFreshImpl = options.fetchBrowsePageFresh;
     this.fetchSyncedLyricsImpl = options.fetchSyncedLyrics;
     this.fetchTrackFreshImpl = options.fetchTrackFresh;
+    this.isSignedInSessionRejectedImpl = options.isSignedInSessionRejected;
   }
 
   protected override async ensureAccountContext(): Promise<void> {}
@@ -327,6 +331,11 @@ class TestableDataSource extends YouTubeMusicDataSource {
   protected override async fetchTrackFresh(trackId: string): Promise<Track> {
     if (this.fetchTrackFreshImpl) return this.fetchTrackFreshImpl(trackId);
     return super.fetchTrackFresh(trackId);
+  }
+
+  protected override async isSignedInSessionRejected(): Promise<boolean> {
+    if (this.isSignedInSessionRejectedImpl) return this.isSignedInSessionRejectedImpl();
+    return false;
   }
 
   async callLoadLibrarySectionResult(
@@ -1483,6 +1492,113 @@ const makeTrack = (id: string, playlistItemId?: string): Track => ({
     "vid_rem_lk2,vid_old_lk1",
     "refreshing LM updates cached library.likedSongs on disk",
   );
+}
+
+// 15. Expired-session VLLM stub (with structure) throws AuthExpiredError instead of wiping Liked Songs.
+{
+  const mem = createMemoryBackend(() => 10_000_000);
+  const store = new CacheStore(mem.backend, () => 10_000_000, { registerWithGlobalTrim: false });
+  const keepLiked = makeTrack("vid_keep_lk1");
+  let browseCalls = 0;
+
+  const emptyFactory = buildMockPages([[]]);
+  const ds = new TestableDataSource(
+    store,
+    async () => emptyFactory(),
+    {
+      actionsExecute: async () => {
+        browseCalls += 1;
+        return { contents: { singleColumnBrowseResultsRenderer: {} } };
+      },
+      isSignedInSessionRejected: async () => true,
+    },
+  );
+  setLiveCookie("cookie-stale");
+  ds.setAccountState("slotA", 0);
+
+  const lmPlaylist: Playlist = { id: "LM", title: "Liked Songs", owner: "YouTube Music", kind: "liked-songs" };
+  const lmKey = `${ds.getScopePrefix()}youtube-music:playlist-tracks:v7:LM`;
+  const libKey = `${ds.getScopePrefix()}youtube-music:library:v11`;
+  await store.setJson(lmKey, [keepLiked], { category: "liked-songs" });
+  await store.setJson<LibrarySnapshot>(
+    libKey,
+    {
+      account: { name: "User A" },
+      albums: [],
+      artists: [],
+      playlists: [],
+      likedSongsPlaylist: lmPlaylist,
+      likedSongs: [keepLiked],
+      librarySongs: [],
+      recentlyPlayed: [],
+    },
+    { category: "library" },
+  );
+
+  let authErrorThrown = false;
+  try {
+    await ds.getPlaylistTrackPage(lmPlaylist, undefined, undefined, { forceRefresh: true });
+  } catch (error) {
+    authErrorThrown = error instanceof AuthExpiredError;
+  }
+  equal(authErrorThrown, true, "stale VLLM stub surfaces AuthExpiredError");
+  equal(browseCalls, 1, "stale VLLM stub stops after first empty attempt without burning retries");
+  const preservedLm = await store.getJson<Track[]>(lmKey, { category: "liked-songs" });
+  equal(preservedLm?.length, 1, "stale VLLM stub preserves cached LM tracks");
+  const preservedLib = await store.getJson<LibrarySnapshot>(libKey, { category: "library" });
+  equal(preservedLib?.likedSongs.length, 1, "stale VLLM stub preserves cached library.likedSongs");
+}
+
+// 16. Concurrent ensureAccountContext() calls coalesce until slot and channel scope settle.
+{
+  const mem = createMemoryBackend(() => 11_000_000);
+  const store = new CacheStore(mem.backend, () => 11_000_000, { registerWithGlobalTrim: false });
+  let releaseAccounts!: () => void;
+  const accountsGate = new Promise<void>((resolve) => {
+    releaseAccounts = resolve;
+  });
+  let listCalls = 0;
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  Object.assign(globalThis, {
+    window: {
+      __TAURI_INTERNALS__: {
+        invoke: async (command: string) => {
+          if (command === "list_youtube_music_accounts") {
+            listCalls += 1;
+            await accountsGate;
+            return [{ slotId: "slotConcurrent", name: "User", isActive: true }];
+          }
+          if (command === "app_settings_get") return null;
+          return null;
+        },
+      },
+    },
+  });
+
+  class AccountContextCheckDataSource extends YouTubeMusicDataSource {
+    async resolveAndReadScope(): Promise<string> {
+      await this.ensureAccountContext();
+      return this.getActiveCacheScope();
+    }
+  }
+
+  try {
+    const ds = new AccountContextCheckDataSource({ store, paceContinuation: async () => {} });
+    const first = ds.resolveAndReadScope();
+    const second = ds.resolveAndReadScope();
+    await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 10));
+    releaseAccounts();
+    const [scopeA, scopeB] = await Promise.all([first, second]);
+    equal(listCalls, 1, "concurrent ensureAccountContext() shares one IPC lookup");
+    check(
+      scopeA.startsWith("slotConcurrent--"),
+      `first caller sees resolved account scope (got ${scopeA})`,
+    );
+    equal(scopeB, scopeA, "second caller waits instead of reading unresolved scope");
+  } finally {
+    Object.assign(globalThis, { window: prevWindow });
+  }
 }
 
 clearCacheInvalidationListeners();
