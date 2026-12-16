@@ -27,6 +27,12 @@
 > [!IMPORTANT]
 > Zuno is an unofficial, independent project. It is not affiliated with, authorized by, sponsored by, or endorsed by YouTube or Google.
 
+## Thanks to our contributors
+
+<a href="https://github.com/noFAYZ/zuno/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=noFAYZ/zuno" />
+</a>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/img/zuno-d1-1.2.PNG" />
@@ -34,12 +40,6 @@
     <img src="assets/img/zuno-d1-1.2.PNG" alt="Zuno home view" width="900" />
   </picture>
 </p>
-
-## Thanks to our contributors
-
-<a href="https://github.com/noFAYZ/zuno/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=noFAYZ/zuno" />
-</a>
 
 ## Download
 
