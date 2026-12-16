@@ -167,6 +167,12 @@ export class LastFmService {
       };
     }
 
+    // Duration may not be available at first observation (audio not loaded yet).
+    // Update it when a later observation provides a valid value.
+    if (!this.tracked.payload.duration && payload.duration) {
+      this.tracked.payload.duration = payload.duration;
+    }
+
     if (update.status !== "playing") {
       this.tracked.lastObservedAtMs = null;
       return;
