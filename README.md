@@ -9,11 +9,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/noFAYZ/zuno/releases/latest"><img src="https://img.shields.io/github/downloads/noFAYZ/zuno/total?style=for-the-badge&color=ff0033&label=downloads" alt="Downloads"></a>
-  <a href="https://github.com/noFAYZ/zuno/releases/latest"><img src="https://img.shields.io/github/package-json/v/noFAYZ/zuno?style=for-the-badge&color=ff3d00&label=version" alt="Version"></a>
+  <a href="https://github.com/noFAYZ/zuno/releases/latest"><img src="https://img.shields.io/github/package-json/v/noFAYZ/zuno?style=for-the-badge&color=ff0033&label=version" alt="Version"></a>
+  <a href="https://github.com/noFAYZ/zuno/releases/latest"><img src="https://img.shields.io/github/downloads/noFAYZ/zuno/total?style=for-the-badge&color=ff3d00&label=downloads" alt="Downloads"></a>
   <a href="https://github.com/noFAYZ/zuno/blob/main/LICENSE"><img src="https://img.shields.io/github/license/noFAYZ/zuno?style=for-the-badge&color=ff6900" alt="License"></a>
   <a href="https://github.com/noFAYZ/zuno/stargazers"><img src="https://img.shields.io/github/stars/noFAYZ/zuno?style=for-the-badge&color=ff9700&label=stars" alt="Stars"></a>
   <a href="https://aur.archlinux.org/packages/zuno"><img src="https://img.shields.io/aur/version/zuno?style=for-the-badge&color=ffc300&label=AUR" alt="AUR"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/noFAYZ/zuno/releases/latest">Download</a>
+  ·
+  <a href="https://github.com/noFAYZ/zuno/issues">Issues</a>
+  ·
+  <a href="https://github.com/noFAYZ/zuno/releases">Changelog</a>
 </p>
 
 > [!IMPORTANT]
@@ -32,6 +40,49 @@
 <a href="https://github.com/noFAYZ/zuno/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=noFAYZ/zuno" />
 </a>
+
+## Download
+
+Get the latest installer for your platform from the **[latest release](https://github.com/noFAYZ/zuno/releases/latest)**.
+
+| Platform | Install |
+|---|---|
+| Windows | `.msi` or `.exe` from releases |
+| macOS | `.dmg` from releases |
+| Linux | `.deb`, `.rpm`, `.AppImage`, or AUR: `yay -S zuno` |
+
+## Features
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <b>🎵 Playback</b><br />
+      Tabs, gapless queue, shuffle, recommendations, mini player, media keys, tray integration
+    </td>
+    <td width="33%" valign="top">
+      <b>📚 Library</b><br />
+      Search, liked songs, offline downloads, playlists, local files, batch actions
+    </td>
+    <td width="33%" valign="top">
+      <b>🎤 Lyrics</b><br />
+      Synced lyrics, click-to-seek, timing nudge, per-line translation
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <b>🔔 Integrations</b><br />
+      Discord Rich Presence, Last.fm scrobbling, signed auto-updates
+    </td>
+    <td width="33%" valign="top">
+      <b>🎨 Look & feel</b><br />
+      Light/dark themes, reduced motion, rebindable shortcuts
+    </td>
+    <td width="33%" valign="top">
+      <b>🔒 Account</b><br />
+      Google sign-in, encrypted session, multi-channel switching
+    </td>
+  </tr>
+</table>
 
 ## Screenshots
 
@@ -57,26 +108,6 @@
   </tr>
 </table>
 
-## Features
-
-- **Native desktop app** — Tabs, media keys, mini player, tray integration, Discord Rich Presence, Last.fm scrobbling
-- **Smart library** — Search, offline downloads, playlists, local files, batch actions, import/export
-- **Playback** — Gapless queue, shuffle, recommendations, synced lyrics with translation
-- **Personalization** — Light/dark themes, reduced-motion mode, rebindable shortcuts
-- **Signed updates** — Auto-updater for supported platforms
-
-## Download
-
-Get the latest installer for Windows, macOS or Linux from the **[latest release](https://github.com/noFAYZ/zuno/releases/latest)**.
-
-On Arch and derivatives:
-
-```bash
-yay -S zuno
-# or
-paru -S zuno
-```
-
 ## Platform notes
 
 Windows is the primary target. macOS and Linux are supported with the caveats below.
@@ -84,9 +115,9 @@ Windows is the primary target. macOS and Linux are supported with the caveats be
 <details>
 <summary>Linux</summary>
 
-Install the `.deb`, `.rpm`, or the AUR package. Zuno uses your system's WebKitGTK and GStreamer.
+Zuno uses your system's WebKitGTK and GStreamer.
 
-**No sound / YouTube player error 5:**
+**No sound / YouTube player error 5 — install GStreamer codecs:**
 
 ```bash
 # Debian, Ubuntu, Mint
@@ -99,7 +130,7 @@ sudo dnf install gstreamer1-libav gstreamer1-plugins-base gstreamer1-plugins-goo
 sudo pacman -S gst-libav gst-plugins-base gst-plugins-good
 ```
 
-Confirm the codecs are registered:
+Confirm they are registered:
 
 ```bash
 gst-inspect-1.0 | grep -E 'avdec_aac|avdec_h264'
@@ -107,7 +138,7 @@ gst-inspect-1.0 | grep -E 'avdec_aac|avdec_h264'
 
 **Blank/grey window (Nvidia):**
 
-Zuno applies `webkit2gtk-nvidia-quirk` to handle the common Nvidia/WebKit issues. If you still see a blank window, try:
+Zuno applies `webkit2gtk-nvidia-quirk` for the common Nvidia/WebKit issues. If you still see a blank window, try:
 
 ```bash
 # Wayland
@@ -158,7 +189,7 @@ See the `docs/` folder for architecture and module notes. Contributions are welc
 <details>
 <summary>Credits</summary>
 
-Zuno is a fork of **[JustAnotherMusicClient](https://github.com/2latemc/JustAnotherMusicClient)** by [2latemc](https://github.com/2latemc), used under the Apache 2.0 licence. The original project did the groundwork for YouTube Music on the desktop.
+Zuno is a fork of **[JustAnotherMusicClient](https://github.com/2latemc/JustAnotherMusicClient)** by [2latemc](https://github.com/2latemc), used under the Apache 2.0 licence.
 
 If you want to support the original author, they accept [donations on Ko-fi](https://ko-fi.com/totally2late).
 
