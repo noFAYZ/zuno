@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import { CloseIcon, SearchIcon } from "@/ui/icons";
 import { TrackRow } from "../components/TrackRow";
 import { TrackListSkeleton } from "../components/Skeleton";
 import { useNowPlaying } from "../hooks/useNowPlaying";
+import type { DataSourceFreshnessInfo } from "../../datasource/DataSource";
 import type { Album, Track } from "../../datasource/types";
 import type { LibraryController } from "../../player/LibraryController";
 import type { PlayerControllerActions } from "../../player/playerStore";
@@ -17,6 +19,10 @@ import { formatCollectionMeta, MediaHeader } from "../components/MediaHeader";
 import { useKeyboardShortcuts } from "../settings/keyboardShortcuts";
 import { shouldStartPageSearch } from "./pageSearchKeyboard";
 import { loadFailedMessage } from "../../internal/connectivity";
+import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import { useWindowFocusRevalidate } from "../components/FreshnessControls";
+import { formatRefreshErrorMessage } from "../components/freshnessFormat";
+import { canCommitScopedResult } from "./viewMemoryCache";
 
 /*
  * Collapsed search affordance that widens on hover/focus or while it holds a query —
@@ -64,40 +70,98 @@ export function AlbumView({ album, playerController, libraryController }: AlbumV
     [tracks, offlineState.entries],
   );
 
+  const accountScope = useActiveCacheScope();
+  const [invalidationToken, setInvalidationToken] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [freshness, setFreshness] = useState<DataSourceFreshnessInfo | null>(null);
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [albumSearchQuery, setAlbumSearchQuery] = useState("");
   const albumSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const albumRef = useRef<Album | undefined>(album);
+  const albumIdRef = useRef<string | undefined>(undefined);
+  const prevAlbumTargetRef = useRef<{ albumId: string; scope: string } | null>(null);
+  const manualRefreshSeqRef = useRef(0);
+  const tracksRef = useRef<Track[]>([]);
+
+  albumRef.current = album;
+  albumIdRef.current = album?.id;
+  tracksRef.current = tracks;
+  const albumId = album?.id;
 
   useEffect(() => {
-    if (!album) return;
+    if (!albumId) return;
+    return subscribeCacheInvalidation((event) => {
+      if (
+        event.scope.type === "all"
+        || event.scope.type === "account"
+        || (event.scope.type === "category" && event.scope.category === "album")
+        || (event.scope.type === "album" && event.scope.albumId === albumId)
+      ) {
+        setInvalidationToken((token) => token + 1);
+      }
+    });
+  }, [albumId]);
+
+  useEffect(() => {
+    const activeAlbum = albumRef.current;
+    if (!activeAlbum || !albumId) return;
+    const prevTarget = prevAlbumTargetRef.current;
+    const isContextChange = !prevTarget
+      || prevTarget.albumId !== albumId
+      || prevTarget.scope !== accountScope;
+    prevAlbumTargetRef.current = { albumId, scope: accountScope };
+    const requestScope = accountScope;
+    const hadVisibleTracks = !isContextChange && tracksRef.current.length > 0;
+
     let active = true;
-    setTracks([]);
-    setAlbumSearchQuery("");
-    setIsLoading(true);
-    setError(null);
+    if (isContextChange) {
+      manualRefreshSeqRef.current += 1;
+      setTracks([]);
+      setAlbumSearchQuery("");
+      setIsLoading(true);
+      setError(null);
+      setFreshness(null);
+      setIsManualRefreshing(false);
+    }
     let showedTracks = false;
-    void libraryController.getAlbumTracks(album, (updatedTracks) => {
-      if (!active) return;
-      showedTracks = updatedTracks.length > 0;
-      setTracks(updatedTracks);
-      if (updatedTracks.length > 0) setIsLoading(false);
-    })
+    void libraryController.getAlbumTracks(
+      activeAlbum,
+      (updatedTracks) => {
+        if (!active || !canCommitScopedResult(requestScope)) return;
+        showedTracks = updatedTracks.length > 0;
+        setTracks(updatedTracks);
+        setError(null);
+        if (updatedTracks.length > 0) setIsLoading(false);
+      },
+      {
+        onFreshness: (info) => {
+          if (active && canCommitScopedResult(requestScope)) {
+            setFreshness(info);
+          }
+        },
+      },
+    )
       .then((items) => {
-        if (!active) return;
+        if (!active || !canCommitScopedResult(requestScope)) return;
         showedTracks = true;
         setTracks(items);
+        setError(null);
       })
       .catch(() => {
-        if (active && !showedTracks) setError(loadFailedMessage("Unable to load this album."));
+        if (active && canCommitScopedResult(requestScope) && !showedTracks && !hadVisibleTracks) {
+          setError(loadFailedMessage("Unable to load this album."));
+        }
       })
       .finally(() => {
-        if (active) setIsLoading(false);
+        if (active && canCommitScopedResult(requestScope)) setIsLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [album, libraryController]);
+  }, [accountScope, albumId, invalidationToken, libraryController]);
 
   const visibleTracks = useMemo(() => {
     const query = albumSearchQuery.trim().toLocaleLowerCase();
@@ -123,6 +187,91 @@ export function AlbumView({ album, playerController, libraryController }: AlbumV
     window.addEventListener("keydown", handlePageSearchKeyDown);
     return () => window.removeEventListener("keydown", handlePageSearchKeyDown);
   }, [album, error, isLoading, keyboardShortcuts, tracks.length]);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  }, []);
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
+  const handleManualRefresh = useCallback(async () => {
+    const activeAlbum = albumRef.current;
+    if (!activeAlbum || isManualRefreshing) return;
+
+    const targetId = activeAlbum.id;
+    const requestScope = accountScope;
+    const refreshSeq = ++manualRefreshSeqRef.current;
+    const hadVisibleTracks = tracksRef.current.length > 0;
+    const isRefreshCurrent = () =>
+      manualRefreshSeqRef.current === refreshSeq
+      && albumIdRef.current === targetId
+      && canCommitScopedResult(requestScope);
+    setIsManualRefreshing(true);
+
+    try {
+      const items = await libraryController.getAlbumTracks(
+        activeAlbum,
+        undefined,
+        {
+          forceRefresh: true,
+          onFreshness: (info) => {
+            if (isRefreshCurrent()) {
+              setFreshness(info);
+            }
+          },
+        },
+      );
+      if (!isRefreshCurrent()) return;
+      setTracks(items);
+      setError(null);
+      setIsLoading(false);
+    } catch (refreshError) {
+      if (!isRefreshCurrent()) return;
+      const message = formatRefreshErrorMessage(refreshError, "Unable to refresh this album.");
+      if (hadVisibleTracks) {
+        showToast(message);
+      } else {
+        setError(message);
+      }
+    } finally {
+      if (isRefreshCurrent()) {
+        setIsManualRefreshing(false);
+      }
+    }
+  }, [accountScope, isManualRefreshing, libraryController, showToast]);
+
+  useWindowFocusRevalidate({
+    category: "album",
+    enabled: Boolean(albumId && !isLoading && !error),
+    isBusy: isLoading || isManualRefreshing,
+    onRevalidate: () => {
+      const activeAlbum = albumRef.current;
+      if (!activeAlbum) return;
+      const targetId = activeAlbum.id;
+      const requestScope = accountScope;
+      void libraryController.getAlbumTracks(
+        activeAlbum,
+        (updatedTracks) => {
+          if (albumIdRef.current === targetId && canCommitScopedResult(requestScope)) {
+            setTracks(updatedTracks);
+          }
+        },
+        {
+          onFreshness: (info) => {
+            if (albumIdRef.current === targetId && canCommitScopedResult(requestScope)) {
+              setFreshness(info);
+            }
+          },
+        },
+      ).catch(() => {
+        // Best-effort focus revalidation.
+      });
+    },
+  });
 
   // Every hook runs before the early return: a hook after it changes the hook count between renders.
   const trackIds = useMemo(() => new Set(tracks.map((track) => track.id)), [tracks]);
@@ -184,6 +333,13 @@ export function AlbumView({ album, playerController, libraryController }: AlbumV
         artworkUrl={album.artworkUrl}
         artworkVariant="album"
         actionsDisabled={isLoading || Boolean(error) || tracks.length === 0}
+        refresh={{
+          onRefresh: () => void handleManualRefresh(),
+          isRefreshing: isManualRefreshing,
+          freshness,
+          label: "Refresh album",
+          showFreshnessBadge: true,
+        }}
         playback={{
           onToggle: togglePlayCollection,
           isPlaying: isCurrentCollection && isPlaying,
@@ -298,6 +454,15 @@ export function AlbumView({ album, playerController, libraryController }: AlbumV
         }}
       />
 
+      {toast && createPortal(
+        <div
+          className="fixed bottom-28 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover/95 px-4 py-2 text-sm text-foreground shadow-2xl backdrop-blur"
+          role="status"
+        >
+          <span>{toast}</span>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

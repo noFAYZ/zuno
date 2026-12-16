@@ -13,11 +13,18 @@ export {};
 
 import {
   __artworkCacheForTest,
+  clearArtworkCache,
   forgetResolvedArtworkUrl,
+  getArtworkCacheStats,
+  getArtworkMaxBlobBytes,
   getResolvedArtworkUrl,
   hasArtworkFailed,
+  isOwnedBlobAlive,
   rememberResolvedArtworkUrl,
   resolveArtworkThroughProxy,
+  setArtworkMaxBlobBytes,
+  subscribeArtworkTrim,
+  trimArtworkBlobs,
 } from "./artworkCache";
 
 function check(condition: boolean, message: string): void {
@@ -170,5 +177,75 @@ equal(__artworkCacheForTest.blobBytes(), 0, "plain URLs weigh nothing");
 __artworkCacheForTest.reset();
 rememberResolvedArtworkUrl("flaky", "https://cdn/flaky.jpg");
 check(!hasArtworkFailed("flaky"), "a source that resolves is no longer marked failed");
+
+// --- configurable blob budget & minimize trim ----------------------------------------------
+
+__artworkCacheForTest.reset();
+revoked.length = 0;
+{
+  const twoMb = 2 * 1024 * 1024;
+  rememberResolvedArtworkUrl("plain-keep", "https://cdn/keep.jpg");
+  rememberResolvedArtworkUrl("blob-1", "blob:trim-1", { ownsObjectUrl: true, byteLength: twoMb });
+  rememberResolvedArtworkUrl("blob-2", "blob:trim-2", { ownsObjectUrl: true, byteLength: twoMb });
+  rememberResolvedArtworkUrl("blob-3", "blob:trim-3", { ownsObjectUrl: true, byteLength: twoMb });
+
+  setArtworkMaxBlobBytes(4 * 1024 * 1024);
+  equal(getArtworkMaxBlobBytes(), 4 * 1024 * 1024, "updates configurable blob budget");
+  check(__artworkCacheForTest.blobBytes() <= 4 * 1024 * 1024, "lowering budget immediately evicts excess blobs");
+  equal(getResolvedArtworkUrl("blob-1"), undefined, "coldest blob evicted when budget drops");
+  equal(getResolvedArtworkUrl("plain-keep"), "https://cdn/keep.jpg", "plain URLs remain intact");
+
+  trimArtworkBlobs();
+  equal(__artworkCacheForTest.blobBytes(), 0, "trimArtworkBlobs releases all owned blob bytes");
+  equal(getResolvedArtworkUrl("blob-3"), undefined, "trimmed blobs are removed");
+  equal(getResolvedArtworkUrl("plain-keep"), "https://cdn/keep.jpg", "trimArtworkBlobs keeps plain CDN URLs");
+}
+
+// --- trim notifications, live-blob checks, and clear-vs-inflight guard ---------------------
+
+__artworkCacheForTest.reset();
+{
+  let trimEvents = 0;
+  const unsub = subscribeArtworkTrim(() => {
+    trimEvents += 1;
+  });
+
+  rememberResolvedArtworkUrl("live-cover", "blob:live-check", {
+    ownsObjectUrl: true,
+    byteLength: 1024,
+  });
+  equal(isOwnedBlobAlive("blob:live-check"), true, "reports owned blob alive before trim");
+
+  trimArtworkBlobs();
+  equal(isOwnedBlobAlive("blob:live-check"), false, "reports owned blob dead after trim");
+  equal(trimEvents, 1, "notifies trim subscribers when owned blobs are revoked");
+
+  // Second trim with zero blobs should not emit redundant notifications.
+  trimArtworkBlobs();
+  equal(trimEvents, 1, "skips notification when no blobs were revoked");
+  unsub();
+
+  // In-flight proxy fetch started before clearArtworkCache must not resurrect after clear.
+  let releaseFetch = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseFetch = resolve;
+  });
+  const pending = resolveArtworkThroughProxy("cleared-midflight", async () => {
+    await gate;
+    return { size: 512 } as Blob;
+  });
+  clearArtworkCache();
+  releaseFetch();
+  const resolvedAfterClear = await pending;
+  equal(resolvedAfterClear, null, "in-flight proxy fetch discarded when cache is cleared");
+  equal(getResolvedArtworkUrl("cleared-midflight"), undefined, "post-clear cache remains empty");
+
+  rememberResolvedArtworkUrl("stats-plain", "https://cdn/stats.jpg");
+  rememberResolvedArtworkUrl("stats-blob", "blob:stats-1", { ownsObjectUrl: true, byteLength: 2048 });
+  const stats = getArtworkCacheStats();
+  equal(stats.entryCount, 2, "stats counts resolved entries");
+  equal(stats.blobCount, 1, "stats counts owned blobs");
+  equal(stats.blobBytes, 2048, "stats reports owned blob bytes");
+}
 
 console.log("artworkCache: ok");

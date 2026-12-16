@@ -10,7 +10,11 @@ See [architecture.md](./architecture.md) for the system view.
 | File | Lines | Responsibility |
 |---|---|---|
 | `main.rs` | 24 | Windows AppUserModelID, WebView2 diagnostics workaround, calls `run()` |
-| `lib.rs` | ~3940 | Everything else: commands, cache, settings, logging, session storage + cookie jar, HTTP proxy, audio fetch, offline store, local files/tags/watcher, media server, tray, window events, builder wiring |
+| `lib.rs` | Commands, settings, logging, session storage + cookie jar, HTTP proxy, audio fetch, offline store, local files/tags/watcher, media server, tray, window events, builder wiring |
+| `cache/mod.rs` | Cache state, IPC commands, indexed disk storage, migration, memory trim and exit flush |
+| `cache/entry.rs` | Entry format, key/content hashing, atomic writes, private permissions and category inference |
+| `cache/index.rs` | In-memory index and `index.bin` serialization/rebuild |
+| `cache/eviction.rs` | TTL-first and least-recently-used eviction planning |
 | `audio.rs` | ~460 | The native engine: two rodio decks, the crossfade ramp, the position tick, and the blocking reader that lets symphonia decode a body still downloading |
 | `opus_source.rs` | ~250 | Opus playback — symphonia demuxes the WebM/Ogg container, libopus decodes the packets, the result is a rodio `Source` |
 | `equalizer.rs` | ~300 | Ten-band graphic EQ: a cascade of peaking biquads between the decoder and the deck |
@@ -37,7 +41,7 @@ crate (Media, Media_Playback, Storage_Streams, Win32 Shell/Gdi/Com/UI/Controls).
 ## 2. `run()` — startup
 
 ```rust
-manage(CacheLock)            // Mutex<()> serializing all cache file ops
+manage(Arc<CacheState>)      // indexed cache state; per-key stripes serialize entry-file work
 manage(AppSettingsLock)      // Mutex<()> serializing settings file ops
 manage(YoutubeCookieJar)     // Mutex<CookieJarState> — the live session cookies
 manage(DiscordRpcManager)
@@ -101,22 +105,54 @@ Every command is invoked from TypeScript via `@tauri-apps/api/core`'s `invoke` a
 Simple flat `HashMap<String, Value>`. Whole-file rewrite per key — fine at this scale, and the mutex
 prevents interleaved writes. Rust reads one key of its own out of this file: `minimize-to-tray`.
 
-### Data cache — `<app_cache_dir>/data-cache-v1/`
+### Data cache — `<app_cache_dir>/data-cache-v2/`
 
 | Command | Signature | Notes |
 |---|---|---|
-| `cache_get` | `(key) -> Option<String>` | Touches `last_accessed_ms` and rewrites the entry |
-| `cache_set` | `(key, value) -> { changed }` | `changed` lets the frontend skip re-rendering identical data after a background refresh |
-| `cache_stats` | `() -> { maxBytes, usedBytes, entryCount }` | |
-| `cache_set_max_bytes` | `(maxBytes) -> CacheStats` | Applies eviction immediately |
-| `cache_clear` | `() -> CacheStats` | Removes and recreates `entries/` |
+| `cache_get` | `(key) -> Option<String>` | Returns an entry only while its retention TTL is valid. |
+| `cache_get_meta` | `(key, allowExpired?) -> Option<CacheEntryMeta>` | Returns the value, category, update time, TTL, and retention-expired state. |
+| `cache_set` | `(key, value, category?, ttlMs?) -> CacheWriteResult` | Reports whether content changed and whether disk writes are available. |
+| `cache_remove` | `(key) -> bool` | Removes one entry. |
+| `cache_invalidate_prefix` | `(prefix) -> usize` | Removes matching entries; used for scoped and schema cleanup. |
+| `cache_stats` | `() -> CacheStats` | Includes byte and entry totals plus writability/error status. |
+| `cache_category_stats` | `() -> CategoryCacheStats[]` | Returns usage and entry count by inferred or explicit category. |
+| `cache_clear_category` | `(category) -> CacheStats` | Removes entries for one category. |
+| `cache_set_disabled_categories` | `(categories) -> CacheStats` | Persists disabled categories and removes their existing entries. |
+| `cache_set_max_bytes` | `(maxBytes) -> CacheStats` | Persists the disk budget and enforces it immediately. |
+| `cache_trim_memory` | `() -> ()` | Trims in-memory index/cache state without clearing disk entries. |
+| `cache_clear` | `() -> CacheStats` | Clears v2 entries and rebuilds the empty index. |
+| `cache_legacy_status` | `() -> LegacyCacheStatus` | Reports whether v1 exists and its size/count. |
+| `cache_migrate_legacy` | `() -> LegacyCacheMigrateResult` | Copies reusable public entries from v1; leaves v1 intact. |
+| `cache_delete_legacy` | `() -> bool` | Deletes the v1 directory independently of migration. |
 
 Implementation details:
 
-- File per entry: `entries/<fnv1a-64 of key, 16 hex>.json`, holding `{ key, value, updatedAtMs, lastAccessedMs }`. The stored `key` is compared on read so a hash collision misses instead of corrupting.
-- Writes are atomic: serialize → write `.tmp` → remove target → rename.
-- `enforce_cache_limit` sorts entries by `last_accessed_ms` and deletes oldest-first until under budget. Runs on every `cache_set` — O(n) directory stat per write; acceptable at current entry counts, worth revisiting if the cache grows into tens of thousands of files.
-- Default budget: 4 GiB (`DEFAULT_CACHE_MAX_BYTES`), configurable in Settings.
+- The directory contains `entries/<hash>.json`, `index.bin`, and `settings.json`. Entries hold the
+  key, value, category, update time, and optional retention TTL. Reads compare the stored key after
+  hashing, so a collision is a miss rather than another key's data.
+- `index.bin` keeps size, category, TTL, and last-access metadata in memory and on disk. A valid
+  index avoids a directory scan at startup; a missing or invalid index is rebuilt from entry files.
+  Reads update LRU metadata in memory, and index writes are debounced for 30 seconds.
+- Entry and metadata writes use temporary files and atomic replacement. Cache file and directory
+  permissions are restricted to the current user where the platform supports it.
+- Eviction removes retention-expired entries first, then least-recently-used entries until usage is
+  at or below 90% of the configured limit. The headroom avoids evicting on every subsequent write.
+- The default disk budget is 512 MiB (`DEFAULT_CACHE_MAX_BYTES`); Settings accepts 64 MiB–16 GiB.
+  If the cache directory is unwritable, the frontend is told and keeps the current session usable
+  with memory-only cache behavior.
+
+`CacheState` protects the in-memory index and settings, not the disk I/O. Per-key hash stripes
+serialize operations on the same entry file while unrelated keys can proceed independently. Cache
+work is moved to blocking tasks so filesystem operations do not block Tauri's async executor.
+Minimize/hide schedules a memory trim and index flush; application exit trims and synchronously
+flushes dirty index metadata. These operations do not clear cached entries.
+
+The frontend owns freshness policy, account-scoped keys, and request coalescing; Rust owns durable
+entry storage, category accounting, retention metadata, disk limits, and migration. Disabling search
+or browse caching removes that category and blocks subsequent writes. The explicit v1 migration
+copies public track metadata, lyrics, and translations only; account-specific data is not imported
+as shared data. A separate frontend one-time cleanup removes legacy unscoped account and discovery
+keys from v2.
 
 ### Logging
 

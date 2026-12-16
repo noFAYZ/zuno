@@ -322,14 +322,16 @@ export class AudioEngine {
     sourceUrl?: string,
     rustSource?: RustAudioSource,
     durationSec?: number,
+    shouldAbort?: () => boolean,
   ): Promise<void> {
+    if (shouldAbort?.()) return;
     if (this.useRustAudio) {
       if (!rustSource) {
         throw new Error("Rust playback requires a resolved audio source.");
       }
       this.releaseIframePlayer();
       // `loadRustAudio` releases the `<audio>` element itself, so both entry points get it.
-      await this.loadRustAudio(videoId, rustSource, durationSec ?? 0);
+      await this.loadRustAudio(videoId, rustSource, durationSec ?? 0, shouldAbort);
       return;
     }
 
@@ -343,11 +345,11 @@ export class AudioEngine {
        * still sounding when the setting changed finally lets go of its subframe.
        */
       this.releaseIframePlayer();
-      await this.loadNativeAudio(videoId, audioData, mimeType, sourceUrl);
+      await this.loadNativeAudio(videoId, audioData, mimeType, sourceUrl, shouldAbort);
       return;
     }
 
-    await this.loadIframeTrack(videoId);
+    await this.loadIframeTrack(videoId, shouldAbort);
   }
 
   /**
@@ -360,20 +362,29 @@ export class AudioEngine {
    *
    * Costs the `youtube.com` subframe for this track only — the next one tries Rust again.
    */
-  async loadIframeFallback(videoId: string): Promise<void> {
+  async loadIframeFallback(videoId: string, shouldAbort?: () => boolean): Promise<void> {
+    if (shouldAbort?.()) return;
     this.releaseRustAudio();
     this.releaseNativeAudio();
     this.iframeFallbackActive = true;
-    await this.loadIframeTrack(videoId);
+    const completed = await this.loadIframeTrack(videoId, shouldAbort);
+    if (!completed || shouldAbort?.()) {
+      if (shouldAbort?.()) this.iframeFallbackActive = false;
+      return;
+    }
     logInternalWarn("AudioEngine fell back to the YouTube player", { videoId });
   }
 
-  private async loadIframeTrack(videoId: string): Promise<void> {
+  private async loadIframeTrack(
+    videoId: string,
+    shouldAbort?: () => boolean,
+  ): Promise<boolean> {
     const requestId = ++this.loadRequestId;
+    if (shouldAbort?.()) return false;
     this.releaseNativeAudio();
     const player = await this.ensurePlayer();
-    if (requestId !== this.loadRequestId) return;
-    if (this.currentVideoId === videoId) return;
+    if (requestId !== this.loadRequestId || shouldAbort?.()) return false;
+    if (this.currentVideoId === videoId) return true;
 
     this.currentVideoId = videoId;
     // A previous track may already have left the player in CUED. Wait for the
@@ -388,13 +399,22 @@ export class AudioEngine {
     try {
       await cued;
     } catch (error) {
-      if (requestId === this.loadRequestId && this.currentVideoId === videoId) {
+      if (requestId !== this.loadRequestId || shouldAbort?.()) {
+        if (this.currentVideoId === videoId) {
+          this.currentVideoId = null;
+        }
+        return false;
+      }
+      if (this.currentVideoId === videoId) {
         this.currentVideoId = null;
       }
       throw error;
     }
-    if (requestId !== this.loadRequestId || this.currentVideoId !== videoId) return;
+    if (requestId !== this.loadRequestId || this.currentVideoId !== videoId || shouldAbort?.()) {
+      return false;
+    }
     logInternalInfo("AudioEngine.loadTrack cued", { videoId });
+    return true;
   }
 
   async loadNativeFallback(
@@ -404,13 +424,15 @@ export class AudioEngine {
     sourceUrl?: string,
     rustSource?: RustAudioSource,
     durationSec?: number,
+    shouldAbort?: () => boolean,
   ): Promise<void> {
+    if (shouldAbort?.()) return;
     this.player?.stopVideo();
     if (this.useRustAudio && rustSource) {
-      await this.loadRustAudio(videoId, rustSource, durationSec ?? 0);
+      await this.loadRustAudio(videoId, rustSource, durationSec ?? 0, shouldAbort);
       return;
     }
-    await this.loadNativeAudio(videoId, audioData, mimeType, sourceUrl);
+    await this.loadNativeAudio(videoId, audioData, mimeType, sourceUrl, shouldAbort);
   }
 
   setOnEnded(listener: (() => void) | null): void {
@@ -992,8 +1014,10 @@ export class AudioEngine {
     videoId: string,
     source: RustAudioSource,
     durationSec: number,
+    shouldAbort?: () => boolean,
   ): Promise<void> {
     const requestId = ++this.loadRequestId;
+    if (shouldAbort?.()) return;
     this.iframeFallbackActive = false;
     routeRustEnded();
     /*
@@ -1022,10 +1046,16 @@ export class AudioEngine {
       this.rustStandbyTrackId = null;
       this.rustStandbyDurationSec = 0;
       await rustAudio.dropStandby().catch(() => {});
+      if (requestId !== this.loadRequestId || shouldAbort?.()) return;
     }
 
     const duration = await rustAudio.load(videoId, source, durationSec);
-    if (requestId !== this.loadRequestId) return;
+    if (requestId !== this.loadRequestId || shouldAbort?.()) {
+      if (shouldAbort?.() && requestId === this.loadRequestId) {
+        void rustAudio.dropActive().catch(() => {});
+      }
+      return;
+    }
 
     this.rustTrackId = videoId;
     this.rustDurationSec = duration;
@@ -1063,8 +1093,10 @@ export class AudioEngine {
     audioData?: ArrayBuffer,
     mimeType?: string,
     sourceUrl?: string,
+    shouldAbort?: () => boolean,
   ): Promise<void> {
     const requestId = ++this.loadRequestId;
+    if (shouldAbort?.()) return;
     this.iframeFallbackActive = false;
     // This is the path that publishes bodies to the media server, so a later switch back to the
     // Rust engine has something to release again.
@@ -1115,7 +1147,12 @@ export class AudioEngine {
       audio.load();
     });
 
-    if (requestId !== this.loadRequestId) return;
+    if (requestId !== this.loadRequestId || shouldAbort?.()) {
+      if (this.audio === audio) {
+        this.releaseNativeAudio();
+      }
+      return;
+    }
     logInternalInfo("AudioEngine native audio loaded", {
       videoId,
       byteLength: audioData?.byteLength ?? null,

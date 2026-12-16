@@ -16,6 +16,7 @@ import {
 } from "./trackContextMenuContext";
 import type { LibraryController } from "../../player/LibraryController";
 import { logInternalError } from "../../internal/logging";
+import { isOnline } from "../../internal/connectivity";
 import {
   cancelDownload,
   getOfflineStatus,
@@ -51,7 +52,7 @@ import {
   isLocalPlaylist,
   subscribeToLocalPlaylists,
 } from "../../player/localPlaylists";
-import { isTrackKnownInPlaylist } from "../../player/playlistMembership";
+import { isTrackKnownInPlaylist, reconcileTrackPlaylists } from "../../player/playlistMembership";
 import { ArtistLinks } from "./ArtistLinks";
 import { TagEditor } from "./TagEditor";
 
@@ -103,6 +104,7 @@ export function TrackContextMenuProvider({
   const [batchTracks, setBatchTracks] = useState<Track[] | null>(null);
   /** Playlists YouTube says already hold this song, as answered for the open picker. */
   const [remoteMembership, setRemoteMembership] = useState<ReadonlySet<string>>(NO_MEMBERSHIP);
+  const [remoteMembershipLoaded, setRemoteMembershipLoaded] = useState(false);
 
   const localPlaylists = useSyncExternalStore(
     subscribeToLocalPlaylists,
@@ -143,28 +145,37 @@ export function TrackContextMenuProvider({
     return matching.map((playlist) => ({
       playlist,
       isMember: track
-        ? isTrackKnownInPlaylist(track, playlist)
-          || remoteMembership.has(barePlaylistId(playlist.id))
+        ? isLocalPlaylist(playlist)
+          ? isTrackKnownInPlaylist(track, playlist)
+          : remoteMembershipLoaded
+            ? remoteMembership.has(barePlaylistId(playlist.id))
+            : isTrackKnownInPlaylist(track, playlist)
         : false,
     }));
-  }, [libraryState.library?.playlists, localPlaylists, query, remoteMembership, track]);
+  }, [libraryState.library?.playlists, localPlaylists, query, remoteMembership, remoteMembershipLoaded, track]);
 
   /*
    * The local record only knows about adds made here — anything added on the web, on a phone,
    * or before this app existed had no tick. Asking YouTube when the picker opens is one
    * request and covers all of it; the local record still draws the ticks in the meantime, and
-   * remains the whole answer for local playlists and for a source that cannot be asked.
+   * remains the whole answer for local playlists, offline mode, and sources that cannot be asked.
    */
   useEffect(() => {
-    if (!isPickerOpen || !track || track.source === "local") {
+    if (!isPickerOpen || !track || track.source === "local" || libraryState.status !== "ready" || !isOnline()) {
       setRemoteMembership(NO_MEMBERSHIP);
+      setRemoteMembershipLoaded(false);
       return;
     }
 
     let active = true;
+    setRemoteMembership(NO_MEMBERSHIP);
+    setRemoteMembershipLoaded(false);
     void libraryController.getPlaylistIdsContainingTrack(track)
       .then((ids) => {
-        if (active) setRemoteMembership(new Set(ids.map(barePlaylistId)));
+        if (!active) return;
+        reconcileTrackPlaylists(track, ids);
+        setRemoteMembership(new Set(ids.map(barePlaylistId)));
+        setRemoteMembershipLoaded(true);
       })
       .catch((error: unknown) => {
         logInternalError("TrackContextMenu.playlistMembership failed", error);
@@ -172,7 +183,7 @@ export function TrackContextMenuProvider({
     return () => {
       active = false;
     };
-  }, [isPickerOpen, libraryController, track]);
+  }, [isPickerOpen, libraryController, libraryState.status, track]);
 
   useEffect(() => {
     if (!menuPosition) return;

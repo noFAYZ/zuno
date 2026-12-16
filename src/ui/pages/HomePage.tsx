@@ -19,6 +19,12 @@ import { TrackRow } from "../components/TrackRow";
 import { useNowPlaying } from "../hooks/useNowPlaying";
 import { isOnline, useOnline } from "../../internal/connectivity";
 import { useOfflineEntries } from "../../player/offlineStore";
+import { getActiveCacheScope, subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import {
+  canCommitSuggestionLoad,
+  makeSuggestionCacheKey,
+  suggestionMemoryStore,
+} from "./viewMemoryCache";
 
 const FALLBACK_QUERIES = [
   "new music",
@@ -74,38 +80,7 @@ const TOP_SUGGESTIONS_COUNT = 11;
 /** Same size as "Listen again" — two rows of recommendations should read as two equal shelves. */
 const MORE_SUGGESTIONS_COUNT = RECENT_LARGE_COUNT;
 
-const suggestionCache = new Map<string, Track[]>();
-const suggestionLoads = new Map<string, Promise<Track[]>>();
 const EMPTY_TRACKS: Track[] = [];
-
-/**
- * Cap on memoized suggestion sets.
- *
- * The key carries both the tab and a signature of the recently-played list, so a new entry
- * appears for every tab and again on every library refresh — and each holds 36 full tracks.
- * Unbounded, that grew for as long as the app stayed open.
- *
- * Insertion order gives LRU for free: reads re-insert, so eviction takes the coldest.
- */
-const MAX_SUGGESTION_ENTRIES = 20;
-
-function readSuggestionCache(key: string): Track[] | undefined {
-  const hit = suggestionCache.get(key);
-  if (hit === undefined) return undefined;
-  suggestionCache.delete(key);
-  suggestionCache.set(key, hit);
-  return hit;
-}
-
-function writeSuggestionCache(key: string, tracks: Track[]): void {
-  suggestionCache.delete(key);
-  suggestionCache.set(key, tracks);
-
-  for (const coldest of [...suggestionCache.keys()]) {
-    if (suggestionCache.size <= MAX_SUGGESTION_ENTRIES) break;
-    suggestionCache.delete(coldest);
-  }
-}
 
 interface HomePageProps {
   tabId: string;
@@ -145,23 +120,25 @@ export function HomePage({
     () => libraryState.library?.recentlyPlayed ?? EMPTY_TRACKS,
     [libraryState.library],
   );
-  const recentTrackKey = recentlyPlayed.map((track) => track.id).join(":");
-  /*
-   * Computed before the state below, not after, so the initial render can read the cache under
-   * the key writes actually use. It previously seeded from `tabId` alone — a key nothing ever
-   * stored — so the memo never hit and Home opened on a spinner every single time, which is
-   * the exact thing this cache exists to prevent.
-   */
-  const suggestionCacheKey = recentlyPlayed.length > 0
-    ? `${tabId}:recent:${recentTrackKey}`
-    : `${tabId}:${libraryState.status}:empty`;
+  const recentTrackIds = useMemo(
+    () => recentlyPlayed.map((track) => track.id),
+    [recentlyPlayed],
+  );
+  const accountScope = useActiveCacheScope();
+  const suggestionCacheKey = makeSuggestionCacheKey(
+    accountScope,
+    tabId,
+    recentTrackIds,
+    libraryState.status,
+  );
   const [suggestions, setSuggestions] = useState<Track[]>(
-    () => readSuggestionCache(suggestionCacheKey) ?? [],
+    () => suggestionMemoryStore.get(suggestionCacheKey) ?? [],
   );
   const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(
-    () => !suggestionCache.has(suggestionCacheKey),
+    () => !suggestionMemoryStore.has(suggestionCacheKey),
   );
   const [isSurpriseSpinning, setIsSurpriseSpinning] = useState(false);
+  const [invalidationToken, setInvalidationToken] = useState(0);
   const loadIdRef = useRef(0);
   /*
    * What is shown as "Recently played": this session's plays first, then YouTube's history.
@@ -190,6 +167,17 @@ export function HomePage({
       || libraryState.status === "authorizing"
     );
 
+  useEffect(() => subscribeCacheInvalidation((event) => {
+    if (event.reason === "privacy") return;
+    if (
+      event.scope.type === "all"
+      || event.scope.type === "account"
+      || (event.scope.type === "category" && event.scope.category === "recommendations")
+    ) {
+      setInvalidationToken((token) => token + 1);
+    }
+  }), []);
+
   useEffect(() => {
     // Offline, every recommendation fails; `online` in the deps reloads them on reconnect.
     if (!online) return;
@@ -200,7 +188,7 @@ export function HomePage({
       return;
     }
 
-    const cached = readSuggestionCache(suggestionCacheKey);
+    const cached = suggestionMemoryStore.get(suggestionCacheKey);
     if (cached) {
       setSuggestions(cached);
       setIsLoadingSuggestions(false);
@@ -208,9 +196,12 @@ export function HomePage({
     }
 
     const loadId = ++loadIdRef.current;
+    const requestScope = accountScope;
+    const requestEpoch = suggestionMemoryStore.getEpoch();
+    setSuggestions([]);
     setIsLoadingSuggestions(true);
 
-    let loadPromise = suggestionLoads.get(suggestionCacheKey);
+    let loadPromise = suggestionMemoryStore.loads.get(suggestionCacheKey);
     if (!loadPromise) {
       loadPromise = (async () => {
         const seeds = shuffle(recentlyPlayed).slice(0, 3);
@@ -236,24 +227,45 @@ export function HomePage({
 
         return shuffle(uniqueTracks([...loaded, ...recentlyPlayed])).slice(0, 36);
       })();
-      suggestionLoads.set(suggestionCacheKey, loadPromise);
+      suggestionMemoryStore.loads.set(suggestionCacheKey, loadPromise);
     }
 
     void loadPromise.then((loadedSuggestions) => {
-      // A load that lost the network is a fallback, not a result worth keeping.
-      if (isOnline()) writeSuggestionCache(suggestionCacheKey, loadedSuggestions);
-      suggestionLoads.delete(suggestionCacheKey);
-      if (loadId !== loadIdRef.current) return;
+      const canCommit = canCommitSuggestionLoad(
+        loadId,
+        loadIdRef.current,
+        requestScope,
+        getActiveCacheScope(),
+        requestEpoch,
+        suggestionMemoryStore.getEpoch(),
+      );
+      if (suggestionMemoryStore.loads.get(suggestionCacheKey) === loadPromise) {
+        suggestionMemoryStore.loads.delete(suggestionCacheKey);
+      }
+      if (!canCommit) return;
+
+      suggestionMemoryStore.setIfScopeCurrent(
+        suggestionCacheKey,
+        requestScope,
+        loadedSuggestions,
+        isOnline(),
+        requestEpoch,
+      );
       setSuggestions(loadedSuggestions);
       setIsLoadingSuggestions(false);
     });
+    return () => {
+      loadIdRef.current += 1;
+    };
   }, [
+    accountScope,
     online,
     isWaitingForLibrary,
     libraryController,
     recentlyPlayed,
     searchController,
     suggestionCacheKey,
+    invalidationToken,
   ]);
 
   const compactRecent = useMemo(

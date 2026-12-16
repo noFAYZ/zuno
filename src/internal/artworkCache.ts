@@ -30,7 +30,9 @@ const MAX_ENTRIES = 500;
  * nothing, and blobs, which cost whatever the image weighs. Five hundred thumbnails and five
  * hundred full-size covers are the same number and two orders of magnitude apart in bytes.
  */
-const MAX_BLOB_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_BLOB_BYTES = 16 * 1024 * 1024;
+const MIN_BLOB_BYTES = 1024 * 1024;
+let maxBlobBytes = DEFAULT_MAX_BLOB_BYTES;
 const MAX_PERSISTED_ENTRIES = 300;
 const STORAGE_KEY = "zuno:artwork-resolved-v1";
 
@@ -53,6 +55,26 @@ const FAILURE_TTL_MS = 60_000;
 const inFlight = new Map<string, Promise<string | null>>();
 
 let persistTimer: number | null = null;
+let cacheGeneration = 0;
+const trimListeners = new Set<() => void>();
+
+function notifyArtworkTrimListeners(): void {
+  for (const listener of [...trimListeners]) {
+    listener();
+  }
+}
+
+export function subscribeArtworkTrim(listener: () => void): () => void {
+  trimListeners.add(listener);
+  return () => {
+    trimListeners.delete(listener);
+  };
+}
+
+/** True while `url` is still an active owned `blob:` URL (not evicted or trimmed). */
+export function isOwnedBlobAlive(url: string): boolean {
+  return ownedBlobBytes.has(url);
+}
 
 export function getResolvedArtworkUrl(sourceUrl: string): string | undefined {
   const hit = resolved.get(sourceUrl);
@@ -82,17 +104,69 @@ export function rememberResolvedArtworkUrl(
   // Anything that resolves is, by definition, no longer a failure.
   failed.delete(sourceUrl);
 
-  // Oldest first, so eviction takes the coldest entry under either limit.
-  for (const oldestKey of [...resolved.keys()]) {
-    if (resolved.size <= MAX_ENTRIES && totalBlobBytes <= MAX_BLOB_BYTES) break;
-    // Never evict the entry just inserted; under a tight budget it is the one still needed.
-    if (oldestKey === sourceUrl) continue;
-    const oldestValue = resolved.get(oldestKey);
-    resolved.delete(oldestKey);
-    if (oldestValue !== undefined) releaseValue(oldestValue);
+  evictToBudget(sourceUrl);
+  schedulePersist();
+}
+
+function evictToBudget(protectedKey?: string): void {
+  // Evict coldest owned blobs first to satisfy the byte budget without dropping 0-byte plain URLs.
+  if (totalBlobBytes > maxBlobBytes) {
+    for (const [oldestKey, oldestValue] of [...resolved.entries()]) {
+      if (totalBlobBytes <= maxBlobBytes) break;
+      if (protectedKey !== undefined && oldestKey === protectedKey) continue;
+      if (!ownedBlobBytes.has(oldestValue)) continue;
+      resolved.delete(oldestKey);
+      releaseValue(oldestValue);
+    }
   }
 
-  schedulePersist();
+  // Enforce the entry-count cap across all entries, coldest first.
+  if (resolved.size > MAX_ENTRIES) {
+    for (const oldestKey of [...resolved.keys()]) {
+      if (resolved.size <= MAX_ENTRIES) break;
+      // Never evict the entry just inserted; under a tight budget it is the one still needed.
+      if (protectedKey !== undefined && oldestKey === protectedKey) continue;
+      const oldestValue = resolved.get(oldestKey);
+      resolved.delete(oldestKey);
+      if (oldestValue !== undefined) releaseValue(oldestValue);
+    }
+  }
+}
+
+export function getArtworkMaxBlobBytes(): number {
+  return maxBlobBytes;
+}
+
+export function getArtworkCacheStats(): {
+  entryCount: number;
+  blobCount: number;
+  blobBytes: number;
+  maxBlobBytes: number;
+} {
+  return {
+    entryCount: resolved.size,
+    blobCount: ownedBlobBytes.size,
+    blobBytes: totalBlobBytes,
+    maxBlobBytes,
+  };
+}
+
+export function setArtworkMaxBlobBytes(bytes: number): void {
+  if (!Number.isFinite(bytes)) return;
+  maxBlobBytes = Math.max(MIN_BLOB_BYTES, Math.floor(bytes));
+  evictToBudget();
+}
+
+/** Evicts and revokes proxied `blob:` URLs on minimize/trim while keeping plain CDN resolutions. */
+export function trimArtworkBlobs(): void {
+  let trimmedAny = false;
+  for (const [key, value] of [...resolved.entries()]) {
+    if (!ownedBlobBytes.has(value)) continue;
+    resolved.delete(key);
+    releaseValue(value);
+    trimmedAny = true;
+  }
+  if (trimmedAny) notifyArtworkTrimListeners();
 }
 
 /**
@@ -164,8 +238,12 @@ export function resolveArtworkThroughProxy(
   const existing = inFlight.get(sourceUrl);
   if (existing) return existing;
 
+  const startGeneration = cacheGeneration;
   const request = fetchBlob()
     .then((blob) => {
+      if (startGeneration !== cacheGeneration) {
+        return null;
+      }
       const objectUrl = URL.createObjectURL(blob);
       // Handed to the cache, which owns revoking it from here on. The size goes with it: it is
       // the only moment the byte count is known, and the budget cannot be enforced without it.
@@ -255,6 +333,8 @@ function persistNow(): void {
 
 /** Used when clearing app data, so stale blobs do not outlive a cache reset. */
 export function clearArtworkCache(): void {
+  cacheGeneration += 1;
+  const hadOwnedBlobs = ownedBlobBytes.size > 0;
   for (const value of [...resolved.values()]) releaseValue(value);
   resolved.clear();
   failed.clear();
@@ -264,6 +344,7 @@ export function clearArtworkCache(): void {
   } catch {
     // Nothing actionable; the in-memory cache is already cleared.
   }
+  if (hadOwnedBlobs) notifyArtworkTrimListeners();
 }
 
 /** Exposed for the self-check only. */
@@ -272,11 +353,16 @@ export const __artworkCacheForTest = {
     resolved.clear();
     ownedBlobBytes.clear();
     totalBlobBytes = 0;
+    maxBlobBytes = DEFAULT_MAX_BLOB_BYTES;
     failed.clear();
     inFlight.clear();
+    trimListeners.clear();
+    cacheGeneration = 0;
   },
   resolvedSize: () => resolved.size,
   inFlightSize: () => inFlight.size,
   blobBytes: () => totalBlobBytes,
-  maxBlobBytes: MAX_BLOB_BYTES,
+  get maxBlobBytes(): number {
+    return maxBlobBytes;
+  },
 };

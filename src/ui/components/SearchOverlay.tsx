@@ -3,13 +3,21 @@ import { cn } from "@/lib/utils";
 import { ClockIcon, CloseIcon, SearchIcon } from "@/ui/icons";
 import type { Album, Artist, Playlist, SearchResults, Track } from "../../datasource/types";
 import type { SearchController } from "../../player/SearchController";
+import { cacheStore } from "../../internal/cache";
+import {
+  RECENT_SEARCHES_KEY,
+  clearRecentSearches,
+  loadRecentSearches,
+  rememberRecentSearch,
+  removeRecentSearch as removeStoredRecentSearch,
+  subscribeRecentSearches,
+} from "./recentSearches";
 import { TrackArtwork } from "./TrackArtwork";
 import { useTrackContextMenu } from "./TrackContextMenu";
 import { isMacOS, primaryModifierLabel } from "../platform";
 import { usePlaylistContextMenu } from "./PlaylistContextMenu";
 
-const RECENT_SEARCHES_KEY = "yt-music-dock:recent-searches";
-const MAX_RECENT_SEARCHES = 5;
+export { RECENT_SEARCHES_KEY, clearRecentSearches };
 
 function normalizeSearchText(value: string): string {
   return value.trim().toLocaleLowerCase();
@@ -36,17 +44,6 @@ function searchMatchScore(value: string, query: string): number {
   if (query.includes(normalizedValue)) return 1;
   if (normalizedValueKey && queryKey && queryKey.includes(normalizedValueKey)) return 1;
   return 0;
-}
-
-function loadRecentSearches(): string[] {
-  try {
-    const value = JSON.parse(localStorage.getItem(RECENT_SEARCHES_KEY) ?? "[]");
-    return Array.isArray(value)
-      ? value.filter((item): item is string => typeof item === "string").slice(0, MAX_RECENT_SEARCHES)
-      : [];
-  } catch {
-    return [];
-  }
 }
 
 interface SearchOverlayProps {
@@ -97,12 +94,15 @@ export function SearchOverlay({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [recentSearches, setRecentSearches] = useState(loadRecentSearches);
 
+  useEffect(() => subscribeRecentSearches(setRecentSearches), []);
+
   useEffect(() => {
     if (!isOpen) return;
     setQuery("");
     setSearchResults({ artists: [], tracks: [], albums: [], playlists: [] });
     setSuggestions([]);
     setSelectedIndex(0);
+    setRecentSearches(loadRecentSearches());
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [activeTabId, isOpen]);
 
@@ -238,24 +238,18 @@ export function SearchOverlay({
     && normalizeSearchText(remotePreview.value.name) === normalizedPreviewQuery
     ? remotePreview
     : libraryPreview ?? remotePreview;
-  const visibleRecentSearches = query ? [] : recentSearches;
+  const visibleRecentSearches =
+    query || cacheStore.isCategoryDisabled("search") ? [] : recentSearches;
   const previewOffset = preview ? 1 : 0;
   const selectableCount =
     1 + previewOffset + suggestions.length + visibleRecentSearches.length;
 
   const rememberSearch = (value: string) => {
-    const normalized = value.trim();
-    if (!normalized) return;
-    const next = [normalized, ...recentSearches.filter((item) => item !== normalized)]
-      .slice(0, MAX_RECENT_SEARCHES);
-    setRecentSearches(next);
-    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+    setRecentSearches(rememberRecentSearch(value));
   };
 
   const removeRecentSearch = (value: string) => {
-    const next = recentSearches.filter((item) => item !== value);
-    setRecentSearches(next);
-    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+    setRecentSearches(removeStoredRecentSearch(value));
     setSelectedIndex(0);
   };
 

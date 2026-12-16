@@ -1,4 +1,9 @@
-import { AuthExpiredError, type DataSource } from "../datasource/DataSource";
+import {
+  AuthExpiredError,
+  type DataSource,
+  type DataSourceFreshnessInfo,
+  type DataSourceReadOptions,
+} from "../datasource/DataSource";
 import type {
   AccountOption,
   GoogleAccountOption,
@@ -69,6 +74,7 @@ export interface LibraryState {
    * connection while every action against it silently failed.
    */
   sessionConfirmedAt: number | null;
+  libraryFreshness: DataSourceFreshnessInfo | null;
 }
 
 type Listener = () => void;
@@ -135,6 +141,7 @@ export class LibraryController {
     pendingLikeTrackIds: new Set(),
     error: null,
     sessionConfirmedAt: null,
+    libraryFreshness: null,
   };
 
   /** Which flow `setAuthStage` is reporting for; the two share every stage but the first. */
@@ -142,6 +149,8 @@ export class LibraryController {
   private dislikedTrackIds: Set<string> = readDislikedTrackIds();
   private sessionRecoveryPromise: Promise<void> | null = null;
   private lastSessionRecoveryAt = 0;
+  private accountGeneration = 0;
+  private libraryRequestEpoch = 0;
 
   constructor(private readonly dataSource: DataSource) {}
 
@@ -239,12 +248,15 @@ export class LibraryController {
    * every action against it failed.
    */
   private setSessionExpired(): void {
+    this.accountGeneration += 1;
+    this.libraryRequestEpoch += 1;
     logInternalInfo("LibraryController session expired");
     this.setState({
       status: "signed-out",
       authPrompt: null,
       error: "Your YouTube Music session expired. Sign in again to sync and to like songs.",
       sessionConfirmedAt: null,
+      libraryFreshness: null,
     });
   }
 
@@ -269,10 +281,16 @@ export class LibraryController {
   }
 
   private async restoreSession(): Promise<void> {
+    const startAccountGen = this.accountGeneration;
     try {
       const cachedLibrary = await this.dataSource.getCachedLibrary?.();
+      if (this.accountGeneration !== startAccountGen) return;
       if (cachedLibrary) {
-        this.setState({ library: cachedLibrary, error: null });
+        this.setState({
+          library: cachedLibrary,
+          libraryFreshness: { state: "stale", updatedAtMs: null, fromCache: true },
+          error: null,
+        });
       }
 
       /*
@@ -283,12 +301,14 @@ export class LibraryController {
        */
       const restored = await this.dataSource.restoreSession?.()
         || await this.dataSource.refreshSession?.();
+      if (this.accountGeneration !== startAccountGen) return;
       if (!restored) {
         this.setState({ status: "signed-out", authPrompt: null, error: null });
         return;
       }
       await this.refresh();
     } catch (error) {
+      if (this.accountGeneration !== startAccountGen) return;
       this.setFailure("Unable to restore your YouTube Music session.", error);
     }
   }
@@ -373,10 +393,19 @@ export class LibraryController {
    * to fully signed out — the same fallback `removeGoogleAccount` uses for a specific account.
    */
   async signOut(): Promise<void> {
+    this.accountGeneration += 1;
+    this.libraryRequestEpoch += 1;
     try {
       const fellBackToAnotherAccount = await this.dataSource.signOut?.() ?? false;
       if (fellBackToAnotherAccount) {
-        this.setState({ status: "loading", library: null, authPrompt: null, error: null, sessionConfirmedAt: null });
+        this.setState({
+          status: "loading",
+          library: null,
+          authPrompt: null,
+          error: null,
+          sessionConfirmedAt: null,
+          libraryFreshness: null,
+        });
         await this.refresh();
         return;
       }
@@ -387,17 +416,18 @@ export class LibraryController {
         pendingLikeTrackIds: new Set(),
         error: null,
         sessionConfirmedAt: null,
+        libraryFreshness: null,
       });
     } catch (error) {
       this.setFailure("Unable to sign out.", error);
     }
   }
 
-  getBrowsePage(target: BrowseTarget): Promise<BrowsePage> {
+  getBrowsePage(target: BrowseTarget, options?: DataSourceReadOptions): Promise<BrowsePage> {
     if (!this.dataSource.getBrowsePage) {
       return Promise.resolve({ title: "", shelves: [] });
     }
-    return this.dataSource.getBrowsePage(target);
+    return this.dataSource.getBrowsePage(target, options);
   }
 
   listAccounts(): Promise<AccountOption[]> {
@@ -412,11 +442,19 @@ export class LibraryController {
    */
   async selectAccount(id: string): Promise<void> {
     if (!this.dataSource.selectAccount) return;
+    this.accountGeneration += 1;
+    this.libraryRequestEpoch += 1;
     this.activeAuthFlow = "account-switch";
     this.setAuthStage("session");
     try {
       await this.dataSource.selectAccount(id);
-      this.setState({ status: "loading", library: null, authPrompt: null, error: null });
+      this.setState({
+        status: "loading",
+        library: null,
+        authPrompt: null,
+        error: null,
+        libraryFreshness: null,
+      });
       // One attempt, unlike sign-in: the session is already established, so a partial library
       // here is a real failure rather than YouTube still catching up with a new login.
       this.setAuthStage("library");
@@ -439,11 +477,20 @@ export class LibraryController {
    */
   async switchGoogleAccount(id: string): Promise<void> {
     if (!this.dataSource.switchGoogleAccount) return;
+    this.accountGeneration += 1;
+    this.libraryRequestEpoch += 1;
     this.activeAuthFlow = "google-account-switch";
     this.setAuthStage("session");
     try {
       await this.dataSource.switchGoogleAccount(id);
-      this.setState({ status: "loading", library: null, authPrompt: null, error: null, sessionConfirmedAt: null });
+      this.setState({
+        status: "loading",
+        library: null,
+        authPrompt: null,
+        error: null,
+        sessionConfirmedAt: null,
+        libraryFreshness: null,
+      });
       this.setAuthStage("library");
       await this.refresh();
     } catch (error) {
@@ -463,6 +510,8 @@ export class LibraryController {
     try {
       const outcome = await this.dataSource.removeGoogleAccount(id);
       if (outcome === "unchanged") return;
+      this.accountGeneration += 1;
+      this.libraryRequestEpoch += 1;
       if (outcome === "signed-out") {
         this.setState({
           status: "signed-out",
@@ -471,43 +520,117 @@ export class LibraryController {
           pendingLikeTrackIds: new Set(),
           error: null,
           sessionConfirmedAt: null,
+          libraryFreshness: null,
         });
         return;
       }
-      this.setState({ status: "loading", library: null, authPrompt: null, error: null, sessionConfirmedAt: null });
+      this.setState({
+        status: "loading",
+        library: null,
+        authPrompt: null,
+        error: null,
+        sessionConfirmedAt: null,
+        libraryFreshness: null,
+      });
       await this.refresh();
     } catch (error) {
       this.setFailure("Unable to remove that account.", error);
     }
   }
 
-  async refresh(options: { suppressFailure?: boolean } = {}): Promise<void> {
+  async refresh(options: { suppressFailure?: boolean; forceRefresh?: boolean } = {}): Promise<void> {
     if (!this.dataSource.getLibrary) return;
+    const capturedAccountGen = this.accountGeneration;
+    const capturedRequestEpoch = ++this.libraryRequestEpoch;
+    const isCurrent = () =>
+      this.accountGeneration === capturedAccountGen
+      && this.libraryRequestEpoch === capturedRequestEpoch;
+
+    const previousStatus = this.state.status;
     this.setState({ status: "loading", authPrompt: null, error: null });
     try {
       const library = await withTimeout(
         this.dataSource.getLibrary(
           (updatedLibrary) => {
+            if (!isCurrent()) return;
             this.setState({ status: "ready", library: updatedLibrary, authPrompt: null, error: null });
           },
           (error) => {
+            if (this.accountGeneration !== capturedAccountGen) return;
             // A background refresh, so there is no caller to throw to — this is the only way an
             // expired session behind a cache hit ever becomes visible.
             if (error instanceof AuthExpiredError) this.markSessionExpired();
+          },
+          {
+            ...(options.forceRefresh ? { forceRefresh: true } : {}),
+            onFreshness: (libraryFreshness) => {
+              if (!isCurrent()) return;
+              this.setState({ libraryFreshness });
+            },
           },
         ),
         LIBRARY_REFRESH_TIMEOUT_MS,
         "YouTube Music library sync timed out.",
       );
+      if (!isCurrent()) return;
       this.applyLibrary(library);
     } catch (error) {
+      if (!isCurrent()) {
+        if (options.suppressFailure) throw error;
+        return;
+      }
       if (error instanceof AuthExpiredError) {
         this.markSessionExpired();
         if (options.suppressFailure) throw error;
         return;
       }
-      if (options.suppressFailure) throw error;
+      if (options.suppressFailure) {
+        if (this.state.library && previousStatus === "ready") {
+          this.setState({ status: "ready" });
+        }
+        throw error;
+      }
       this.setFailure("Unable to load your YouTube Music library.", error);
+    }
+  }
+
+  /**
+   * Quietly revalidates a ready library when the window regains focus without flashing a loading
+   * state on cache hits.
+   */
+  async revalidateIfStale(): Promise<void> {
+    if (!this.dataSource.getLibrary || !this.state.library || this.state.status !== "ready") {
+      return;
+    }
+    const capturedAccountGen = this.accountGeneration;
+    const capturedRequestEpoch = this.libraryRequestEpoch;
+    const isCurrent = () =>
+      this.accountGeneration === capturedAccountGen
+      && this.libraryRequestEpoch === capturedRequestEpoch;
+
+    try {
+      const library = await this.dataSource.getLibrary(
+        (updatedLibrary) => {
+          if (!isCurrent()) return;
+          this.setState({ status: "ready", library: updatedLibrary, authPrompt: null, error: null });
+        },
+        (error) => {
+          if (this.accountGeneration !== capturedAccountGen) return;
+          if (error instanceof AuthExpiredError) this.markSessionExpired();
+        },
+        {
+          onFreshness: (libraryFreshness) => {
+            if (!isCurrent()) return;
+            this.setState({ libraryFreshness });
+          },
+        },
+      );
+      if (!isCurrent()) return;
+      if (library !== this.state.library) {
+        this.setState({ library });
+      }
+    } catch {
+      // Focus revalidation is best-effort and never disturbs an already-loaded library.
     }
   }
 
@@ -561,19 +684,24 @@ export class LibraryController {
     throw lastError ?? new Error("YouTube Music library did not finish syncing after sign-in.");
   }
 
-  async getAlbumTracks(album: Album, onUpdate?: (tracks: Track[]) => void): Promise<Track[]> {
+  async getAlbumTracks(
+    album: Album,
+    onUpdate?: (tracks: Track[]) => void,
+    options?: DataSourceReadOptions,
+  ): Promise<Track[]> {
     if (!this.dataSource.getAlbumTracks) return [];
-    return this.dataSource.getAlbumTracks(album, onUpdate);
+    return this.dataSource.getAlbumTracks(album, onUpdate, options);
   }
 
   async getArtist(
     artistId: string,
     onUpdate?: (artist: ArtistPage) => void,
+    options?: DataSourceReadOptions,
   ): Promise<ArtistPage> {
     if (!this.dataSource.getArtist) {
       throw new Error("Artist pages are unavailable.");
     }
-    return this.dataSource.getArtist(artistId, onUpdate);
+    return this.dataSource.getArtist(artistId, onUpdate, options);
   }
 
   async setArtistSubscribed(artist: Artist, subscribed: boolean): Promise<void> {
@@ -676,20 +804,110 @@ export class LibraryController {
     }
   }
 
-  async getPlaylistTracks(playlist: Playlist, onUpdate?: (tracks: Track[]) => void): Promise<Track[]> {
+  private isLikedPlaylist(playlist: Playlist): boolean {
+    return playlist.kind === "liked-songs" || playlist.id.replace(/^VL/, "") === "LM";
+  }
+
+  /**
+   * Keeps `library.likedSongs` in sync when the user views or refreshes the Liked Songs (`LM`)
+   * playlist directly, so songs liked or unliked on another device update heart state immediately
+   * without waiting for a full library sync.
+   */
+  syncLikedSongsSnapshot(
+    tracks: readonly Track[],
+    options: { replace: boolean },
+  ): void {
+    const currentLibrary = this.state.library;
+    if (!currentLibrary) return;
+
+    const remoteTracks: Track[] = [];
+    const seen = new Set<string>();
+    for (const track of tracks) {
+      if (track.source === "local" || seen.has(track.id)) continue;
+      seen.add(track.id);
+      remoteTracks.push(track);
+    }
+
+    const existingLikedIds = new Set(currentLibrary.likedSongs.map((track) => track.id));
+    let merged = options.replace
+      ? remoteTracks
+      : [
+          ...remoteTracks,
+          ...currentLibrary.likedSongs.filter((track) => !seen.has(track.id)),
+        ];
+
+    // Preserve any in-flight optimistic toggle on this device until `setTrackRating` settles.
+    if (this.state.pendingLikeTrackIds.size > 0) {
+      const mergedIds = new Set(merged.map((track) => track.id));
+      for (const pendingId of this.state.pendingLikeTrackIds) {
+        const shouldBeLiked = existingLikedIds.has(pendingId);
+        if (shouldBeLiked && !mergedIds.has(pendingId)) {
+          const pendingTrack = currentLibrary.likedSongs.find((track) => track.id === pendingId);
+          if (pendingTrack) {
+            merged = [pendingTrack, ...merged];
+            mergedIds.add(pendingId);
+          }
+        } else if (!shouldBeLiked && mergedIds.has(pendingId)) {
+          merged = merged.filter((track) => track.id !== pendingId);
+          mergedIds.delete(pendingId);
+        }
+      }
+    }
+
+    let dislikedChanged = false;
+    if (this.dislikedTrackIds.size > 0) {
+      for (const track of merged) {
+        if (this.dislikedTrackIds.delete(track.id)) {
+          dislikedChanged = true;
+        }
+      }
+      if (dislikedChanged) {
+        this.persistDislikedTrackIds();
+      }
+    }
+
+    const unchanged =
+      merged.length === currentLibrary.likedSongs.length
+      && merged.every((track, index) => track.id === currentLibrary.likedSongs[index]?.id);
+    if (unchanged) return;
+
+    this.setState({
+      library: {
+        ...currentLibrary,
+        likedSongs: merged,
+      },
+    });
+  }
+
+  async getPlaylistTracks(
+    playlist: Playlist,
+    onUpdate?: (tracks: Track[]) => void,
+    options?: DataSourceReadOptions,
+  ): Promise<Track[]> {
     if (isLocalPlaylist(playlist)) {
       const page = await getLocalPlaylistTrackPage(playlist);
       if (page.tracks.length > 0) onUpdate?.(page.tracks);
       return page.tracks;
     }
 
+    const capturedAccountGen = this.accountGeneration;
+    const isLiked = this.isLikedPlaylist(playlist);
     const localTracks = getLocalTracksForPlaylist(playlist);
     const mergeLocalTracks = (tracks: Track[]): Track[] => [...tracks, ...localTracks];
     if (!this.dataSource.getPlaylistTracks) return localTracks;
     const tracks = await this.dataSource.getPlaylistTracks(
       playlist,
-      (updatedTracks) => onUpdate?.(mergeLocalTracks(updatedTracks)),
+      (updatedTracks) => {
+        if (isLiked && this.accountGeneration === capturedAccountGen) {
+          this.syncLikedSongsSnapshot(updatedTracks, { replace: true });
+        }
+        onUpdate?.(mergeLocalTracks(updatedTracks));
+      },
+      options,
     );
+    if (isLiked && this.accountGeneration === capturedAccountGen) {
+      this.syncLikedSongsSnapshot(tracks, { replace: true });
+    }
     return mergeLocalTracks(tracks);
   }
 
@@ -697,13 +915,17 @@ export class LibraryController {
     playlist: Playlist,
     pageKey?: string,
     onUpdate?: (page: TrackPage) => void,
+    options?: DataSourceReadOptions,
   ): Promise<TrackPage> {
     if (isLocalPlaylist(playlist)) {
       const page = pageKey ? { tracks: [], hasMore: false } : await getLocalPlaylistTrackPage(playlist);
+      options?.onFreshness?.({ state: "fresh", updatedAtMs: Date.now(), fromCache: false });
       if (page.tracks.length > 0) onUpdate?.(page);
       return page;
     }
 
+    const capturedAccountGen = this.accountGeneration;
+    const isLiked = this.isLikedPlaylist(playlist);
     const localTracks = pageKey ? [] : getLocalTracksForPlaylist(playlist);
     const mergeLocalTracks = (page: TrackPage): TrackPage => ({
       ...page,
@@ -713,14 +935,32 @@ export class LibraryController {
     if (!this.dataSource.getPlaylistTrackPage) {
       const tracks = pageKey
         ? []
-        : await this.dataSource.getPlaylistTracks?.(playlist) ?? [];
+        : await this.dataSource.getPlaylistTracks?.(playlist, undefined, options) ?? [];
+      if (isLiked && !pageKey && this.accountGeneration === capturedAccountGen) {
+        this.syncLikedSongsSnapshot(tracks, { replace: true });
+      }
       const page = mergeLocalTracks({ tracks, hasMore: false });
       if (page.tracks.length > 0) onUpdate?.(page);
       return page;
     }
-    const page = await this.dataSource.getPlaylistTrackPage(playlist, pageKey, (updatedPage) => {
-      onUpdate?.(pageKey ? updatedPage : mergeLocalTracks(updatedPage));
-    });
+    const page = await this.dataSource.getPlaylistTrackPage(
+      playlist,
+      pageKey,
+      (updatedPage) => {
+        if (isLiked && this.accountGeneration === capturedAccountGen) {
+          this.syncLikedSongsSnapshot(updatedPage.tracks, {
+            replace: !pageKey && !updatedPage.hasMore,
+          });
+        }
+        onUpdate?.(pageKey ? updatedPage : mergeLocalTracks(updatedPage));
+      },
+      options,
+    );
+    if (isLiked && this.accountGeneration === capturedAccountGen) {
+      this.syncLikedSongsSnapshot(page.tracks, {
+        replace: !pageKey && !page.hasMore,
+      });
+    }
     return pageKey ? page : mergeLocalTracks(page);
   }
 
@@ -1109,6 +1349,10 @@ export class LibraryController {
      * something a resync can undo.
      */
     void setAppSetting(DISLIKED_TRACKS_STORAGE_KEY, [...this.dislikedTrackIds]);
+  }
+
+  trimMemory(): void {
+    this.dataSource.trimMemory?.();
   }
 
   private setFailure(message: string, error: unknown) {

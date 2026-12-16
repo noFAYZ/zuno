@@ -1,4 +1,4 @@
-import type { DataSource, StreamData } from "../datasource/DataSource";
+import type { DataSource, DataSourceReadOptions, StreamData } from "../datasource/DataSource";
 import type { Lyrics, LyricsQuery, Track } from "../datasource/types";
 import { logInternalDebug, logInternalError, logInternalInfo, logInternalWarn } from "../internal/logging";
 import { isPrematureEnd } from "./prematureEnd";
@@ -409,6 +409,8 @@ export class PlayerController {
     if (!this.audioEngine.hasPreloaded(videoId)) {
       this.audioEngine.stop();
       this.audioEngine.silenceCompetingPlayback();
+    } else if (this.loadedTrackId === null) {
+      this.audioEngine.abandonActiveLoad();
     }
     // Captured before the reset below: this is the only place that still knows whether a track
     // was already loaded, and `warmNextTrack` below needs that to tell a cold start apart from
@@ -513,7 +515,7 @@ export class PlayerController {
        * track actually lands, so a cold start is one warm behind rather than zero.
        */
       if (hadLoadedTrack) this.warmNextTrack();
-      await this.ensureTrackLoaded(track);
+      await this.ensureTrackLoaded(track, requestId);
       if (requestId !== this.playTrackRequestId) return false;
 
       if (this.isTabActive) {
@@ -556,12 +558,14 @@ export class PlayerController {
         throw new Error("No track available to play.");
       }
 
+      const requestId = this.playTrackRequestId;
       const isResumingLoadedTrack = this.loadedTrackId === track.id;
       if (!isResumingLoadedTrack || this.state.status === "error") {
         this.setState({ status: "loading", error: null });
       }
 
-      await this.ensureTrackLoaded(track);
+      await this.ensureTrackLoaded(track, requestId);
+      if (requestId !== this.playTrackRequestId) return;
       if (this.isTabActive) {
         const playbackStarted = this.playLoadedTrack();
         if (isResumingLoadedTrack) {
@@ -1292,7 +1296,12 @@ export class PlayerController {
     return shuffled;
   }
 
-  private async ensureTrackLoaded(track: Track): Promise<void> {
+  private async ensureTrackLoaded(
+    track: Track,
+    expectedRequestId = this.playTrackRequestId,
+  ): Promise<void> {
+    const isStale = () => expectedRequestId !== this.playTrackRequestId;
+    if (isStale()) return;
     logInternalDebug("PlayerController.ensureTrackLoaded start", {
       trackId: track.id,
       loadedTrackId: this.loadedTrackId,
@@ -1321,6 +1330,7 @@ export class PlayerController {
           track.id,
           this.crossfadeSec * 1000,
         );
+        if (isStale()) return;
         if (swapped) {
           this.loadedTrackId = track.id;
           this.pendingSeekTime = null;
@@ -1354,6 +1364,7 @@ export class PlayerController {
 
       if (track.source === "local") {
         const audioData = await this.dataSource.getStreamData?.(track);
+        if (isStale()) return;
         if (!audioData) {
           throw new Error("The data source does not support local audio playback.");
         }
@@ -1364,7 +1375,9 @@ export class PlayerController {
           audioData.sourceUrl,
           audioData.rustSource,
           track.durationSec,
+          isStale,
         );
+        if (isStale()) return;
         this.loadedTrackId = track.id;
         if (this.pendingSeekTime !== null) {
           this.audioEngine.seekTo(this.pendingSeekTime);
@@ -1431,6 +1444,7 @@ export class PlayerController {
         const audioData = useNativeAudio
           ? warmed ?? await this.dataSource.getStreamData?.(track)
           : undefined;
+        if (isStale()) return;
         if (useNativeAudio && !audioData) {
           throw new Error("The data source does not support native audio playback.");
         }
@@ -1443,6 +1457,7 @@ export class PlayerController {
             audioData.sourceUrl,
             audioData.rustSource,
             track.durationSec,
+            isStale,
           );
         } else {
           await this.audioEngine.loadTrack(
@@ -1452,17 +1467,22 @@ export class PlayerController {
             audioData?.sourceUrl,
             audioData?.rustSource,
             track.durationSec,
+            isStale,
           );
         }
       } catch (error) {
+        // A superseded load's rejection (including a cancelled buffer read) must never touch the
+        // deck or fall back to the IFrame player over the newer track.
+        if (isStale()) return;
         if (canFallBackToIframe) {
           logInternalWarn("PlayerController.ensureTrackLoaded falling back to the YouTube player", {
             trackId: track.id,
             error: getInvokeErrorMessage(error),
           });
-          await this.audioEngine.loadIframeFallback(track.id);
+          await this.audioEngine.loadIframeFallback(track.id, isStale);
         } else if (canFallBackToNative && isEmbedRestrictedPlaybackError(error)) {
           const nativeAudioData = await this.dataSource.getStreamData?.(track);
+          if (isStale()) return;
           if (!nativeAudioData) throw error;
           logInternalWarn("PlayerController.ensureTrackLoaded falling back to native audio", {
             trackId: track.id,
@@ -1475,12 +1495,14 @@ export class PlayerController {
             nativeAudioData.sourceUrl,
             nativeAudioData.rustSource,
             track.durationSec,
+            isStale,
           );
         } else {
           throw error;
         }
       }
 
+      if (isStale()) return;
       this.loadedTrackId = track.id;
       if (this.pendingSeekTime !== null) {
         this.audioEngine.seekTo(this.pendingSeekTime);
@@ -1496,6 +1518,7 @@ export class PlayerController {
       this.warmNextTrack();
       this.beginPlayReport(track);
     } catch (error) {
+      if (isStale()) return;
       logInternalError("PlayerController.ensureTrackLoaded failed", error, {
         trackId: track.id,
       });
@@ -2009,8 +2032,9 @@ export class PlayerController {
     if (this.state.status !== "playing" || !this.state.currentTrack) return;
 
     try {
-      await this.ensureTrackLoaded(this.state.currentTrack);
-      if (!this.isTabActive) return;
+      const requestId = this.playTrackRequestId;
+      await this.ensureTrackLoaded(this.state.currentTrack, requestId);
+      if (requestId !== this.playTrackRequestId || !this.isTabActive) return;
       const playbackStarted = await this.playLoadedTrack();
       if (!playbackStarted) return;
     } catch (error) {
@@ -2056,7 +2080,11 @@ export class PlayerController {
     savePlaybackSettings(this.currentPlaybackSettings());
   }
 
-  async getLyrics(track: Track, query?: LyricsQuery): Promise<Lyrics | null> {
-    return this.dataSource.getLyrics?.(track, query) ?? null;
+  async getLyrics(
+    track: Track,
+    query?: LyricsQuery,
+    options?: DataSourceReadOptions,
+  ): Promise<Lyrics | null> {
+    return this.dataSource.getLyrics?.(track, query, options) ?? null;
   }
 }

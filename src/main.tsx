@@ -5,6 +5,7 @@ import { ErrorBoundary } from "./ui/components/ErrorBoundary";
 import "./ui/styles/global.css";
 import { logInternalError, logInternalInfo } from "./internal/logging";
 import { applyPaperPcMode, hydratePaperPcMode } from "./ui/settings/paperPcMode";
+import { applyCacheSettings, hydrateCacheSettings } from "./ui/settings/cacheSettings";
 import { applyTheme, hydrateTheme, watchSystemTheme } from "./ui/settings/theme";
 import {
   applyNativeWindowControls,
@@ -58,6 +59,7 @@ void detectTilingWindowManager();
 applyTheme();
 watchSystemTheme();
 applyPaperPcMode();
+applyCacheSettings();
 applyRenderEffects();
 watchZoomKeys();
 // One line a minute in the app log, so "the renderer is using 220 MB" can be split into heap,
@@ -68,7 +70,7 @@ void hydrateMainWindowGeometry().then(restoreMainWindowGeometry).catch((error) =
   logInternalError("mainWindowGeometry.restore failed", error);
 });
 void Promise.all([
-  hydratePaperPcMode(),
+  hydratePaperPcMode().then(() => hydrateCacheSettings()),
   hydrateRenderEffects(),
   hydrateZoom(),
   hydrateTheme(),

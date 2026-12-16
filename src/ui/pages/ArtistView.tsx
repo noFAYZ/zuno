@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { SpinnerSteps } from "@/components/motion/loader";
 import { CheckIcon, CopyIcon, UserPlusIcon } from "@/ui/icons";
@@ -9,6 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/motion/select";
+import type { DataSourceFreshnessInfo } from "../../datasource/DataSource";
 import type {
   Album,
   Artist,
@@ -30,6 +31,10 @@ import { useNowPlaying } from "../hooks/useNowPlaying";
 import { usePlaylistContextMenu } from "../components/PlaylistContextMenu";
 import { useTrackContextMenu } from "../components/TrackContextMenu";
 import { loadFailedMessage } from "../../internal/connectivity";
+import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import { useWindowFocusRevalidate } from "../components/FreshnessControls";
+import { formatRefreshErrorMessage } from "../components/freshnessFormat";
+import { artistPageMemoryStore, canCommitScopedResult } from "./viewMemoryCache";
 
 type ReleaseFilter = "all" | "album" | "single" | "ep";
 
@@ -66,13 +71,12 @@ const POPULAR_PREVIEW_COUNT = 6;
  * every remount reset `page` to null and repainted the header from the nav-prop `artist` alone,
  * which for the common case — arriving via ArtistLinks on a track/album row — is an
  * `{id, name}` stub with no artworkUrl at all: the avatar dropped to its placeholder every time
- * you came back, however briefly. Seeding from here instead means a remount of an artist you've
+ * you came back, however briefly. Seeding from here instead means a remounted of an artist you've
  * already viewed repaints instantly while the background refresh below catches it up.
  *
- * ponytail: unbounded for the session — an ArtistPage is small and even a long session visiting
- * hundreds of artists is a non-issue; add an eviction if that stops being true.
+ * Backed by `artistPageMemoryStore` (`20` entries default / `5` in Paper-PC mode), account-scoped
+ * and cleared on `clearCache()`, account switches, or artist invalidations.
  */
-const artistPageMemory = new Map<string, ArtistPage>();
 
 export function ArtistView({
   artist,
@@ -90,6 +94,7 @@ export function ArtistView({
   const { openPlaylistPicker, openTrackMenu } = useTrackContextMenu();
   const { openPlaylistMenu, openAlbumMenu } = usePlaylistContextMenu();
   const { currentTrackId, isPlaying, isLoading: isPlayerLoading } = useNowPlaying();
+  const accountScope = useActiveCacheScope();
   /*
    * Seeded from the remembered page, not always null.
    *
@@ -102,11 +107,11 @@ export function ArtistView({
    * right data on the very first render, flash or race no longer possible.
    */
   const [page, setPage] = useState<ArtistPage | null>(
-    () => (artist ? artistPageMemory.get(artist.id) ?? null : null),
+    () => (artist ? artistPageMemoryStore.get(artist.id, accountScope) : null),
   );
   const [showAllSongs, setShowAllSongs] = useState(false);
   const [isLoading, setIsLoading] = useState(
-    () => !(artist && artistPageMemory.has(artist.id)),
+    () => !(artist && artistPageMemoryStore.has(artist.id, accountScope)),
   );
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<ReleaseFilter>("all");
@@ -121,39 +126,89 @@ export function ArtistView({
     useState<ArtistNotificationLevel>("personalized");
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [freshness, setFreshness] = useState<DataSourceFreshnessInfo | null>(null);
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+  const [invalidationToken, setInvalidationToken] = useState(0);
+  const prevArtistTargetRef = useRef<{ artistId: string; scope: string } | null>(null);
+  const manualRefreshSeqRef = useRef(0);
+  const pageRef = useRef<ArtistPage | null>(page);
+  const artistIdRef = useRef<string | undefined>(undefined);
+  pageRef.current = page;
+  artistIdRef.current = artist?.id;
+  const artistId = artist?.id;
 
   useEffect(() => {
-    if (!artist) return;
+    if (!artistId) return;
+    return subscribeCacheInvalidation((event) => {
+      if (
+        event.scope.type === "all"
+        || event.scope.type === "account"
+        || (event.scope.type === "category" && event.scope.category === "artist")
+        || (event.scope.type === "artist" && event.scope.artistId === artistId)
+      ) {
+        setInvalidationToken((token) => token + 1);
+      }
+    });
+  }, [artistId]);
+
+  useEffect(() => {
+    if (!artist || !artistId) return;
     let active = true;
-    // Whatever this artist last resolved to, if anything — shown immediately while the fetch
-    // below refreshes it, rather than dropping back to the artwork-less nav stub.
-    const remembered = artistPageMemory.get(artist.id) ?? null;
-    setPage(remembered);
-    setIsLoading(!remembered);
-    setError(null);
-    setFilter("all");
-    setShowAllSongs(false);
-    void libraryController.getArtist(artist.id, (updated) => {
-      if (!active) return;
-      setPage(updated);
-      artistPageMemory.set(artist.id, updated);
-    })
+    const requestScope = accountScope;
+    const prevTarget = prevArtistTargetRef.current;
+    const isContextChange = !prevTarget
+      || prevTarget.artistId !== artistId
+      || prevTarget.scope !== accountScope;
+    prevArtistTargetRef.current = { artistId, scope: accountScope };
+    // Whatever this artist last resolved to for this scope, if anything — shown immediately while
+    // the fetch below refreshes it, rather than dropping back to the artwork-less nav stub.
+    const remembered = artistPageMemoryStore.get(artist.id, requestScope);
+    const hasVisiblePage = Boolean(remembered || (!isContextChange && pageRef.current));
+    if (isContextChange) {
+      manualRefreshSeqRef.current += 1;
+      setPage(remembered);
+      setIsLoading(!remembered);
+      setError(null);
+      setFilter("all");
+      setShowAllSongs(false);
+      setFreshness(null);
+      setIsManualRefreshing(false);
+    }
+    void libraryController.getArtist(
+      artist.id,
+      (updated) => {
+        if (!active || !canCommitScopedResult(requestScope)) return;
+        setPage(updated);
+        setError(null);
+        artistPageMemoryStore.setIfScopeCurrent(artist.id, requestScope, updated);
+      },
+      {
+        onFreshness: (info) => {
+          if (active && canCommitScopedResult(requestScope)) {
+            setFreshness(info);
+          }
+        },
+      },
+    )
       .then((result) => {
-        if (!active) return;
+        if (!active || !canCommitScopedResult(requestScope)) return;
         setPage(result);
-        artistPageMemory.set(artist.id, result);
+        setError(null);
+        artistPageMemoryStore.setIfScopeCurrent(artist.id, requestScope, result);
       })
       .catch(() => {
         // A remembered page is still good to show; only a cold load has nothing to fall back to.
-        if (active && !remembered) setError(loadFailedMessage("Unable to load this artist."));
+        if (active && canCommitScopedResult(requestScope) && !hasVisiblePage) {
+          setError(loadFailedMessage("Unable to load this artist."));
+        }
       })
       .finally(() => {
-        if (active) setIsLoading(false);
+        if (active && canCommitScopedResult(requestScope)) setIsLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [artist, libraryController]);
+  }, [artist, artistId, libraryController, accountScope, invalidationToken]);
 
   const releaseTypes = useMemo(
     () => new Set(page?.releases.map((release) => release.releaseType) ?? []),
@@ -190,18 +245,91 @@ export function ArtistView({
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
   }, []);
 
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  }, []);
+
+  const handleManualRefresh = useCallback(async () => {
+    if (!artistId || isManualRefreshing) return;
+    const targetId = artistId;
+    const requestScope = accountScope;
+    const refreshSeq = ++manualRefreshSeqRef.current;
+    const hasVisiblePage = Boolean(pageRef.current);
+    const isRefreshCurrent = () =>
+      manualRefreshSeqRef.current === refreshSeq
+      && artistIdRef.current === targetId
+      && canCommitScopedResult(requestScope);
+    setIsManualRefreshing(true);
+
+    try {
+      const result = await libraryController.getArtist(
+        targetId,
+        undefined,
+        {
+          forceRefresh: true,
+          onFreshness: (info) => {
+            if (isRefreshCurrent()) {
+              setFreshness(info);
+            }
+          },
+        },
+      );
+      if (!isRefreshCurrent()) return;
+      setPage(result);
+      setError(null);
+      setIsLoading(false);
+      artistPageMemoryStore.setIfScopeCurrent(targetId, requestScope, result);
+    } catch (refreshError) {
+      if (!isRefreshCurrent()) return;
+      const message = formatRefreshErrorMessage(refreshError, "Unable to refresh this artist.");
+      if (hasVisiblePage) {
+        showToast(message);
+      } else {
+        setError(message);
+      }
+    } finally {
+      if (isRefreshCurrent()) {
+        setIsManualRefreshing(false);
+      }
+    }
+  }, [accountScope, artistId, isManualRefreshing, libraryController, showToast]);
+
+  useWindowFocusRevalidate({
+    category: "artist",
+    enabled: Boolean(artistId && !isLoading && !error),
+    isBusy: isLoading || isManualRefreshing,
+    onRevalidate: () => {
+      if (!artistId) return;
+      const targetId = artistId;
+      const requestScope = accountScope;
+      void libraryController.getArtist(
+        targetId,
+        (updated) => {
+          if (artistIdRef.current !== targetId || !canCommitScopedResult(requestScope)) return;
+          setPage(updated);
+          artistPageMemoryStore.setIfScopeCurrent(targetId, requestScope, updated);
+        },
+        {
+          onFreshness: (info) => {
+            if (artistIdRef.current === targetId && canCommitScopedResult(requestScope)) {
+              setFreshness(info);
+            }
+          },
+        },
+      ).catch(() => {
+        // Best-effort focus revalidation.
+      });
+    },
+  });
+
   // Before the early return, so the hook count never changes between renders.
   const trackIds = useMemo(
     () => new Set((page?.allSongs ?? []).map((track) => track.id)),
     [page],
   );
   if (!artist || !displayedArtist) return null;
-
-  const showToast = (message: string) => {
-    setToast(message);
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
-  };
 
   const isCurrentCollection = currentTrackId !== null && trackIds.has(currentTrackId);
 
@@ -336,6 +464,13 @@ export function ArtistView({
           />
         }
         actionsDisabled={isLoading || Boolean(error) || !page?.allSongs.length}
+        refresh={{
+          onRefresh: () => void handleManualRefresh(),
+          isRefreshing: isManualRefreshing,
+          freshness,
+          label: "Refresh artist",
+          showFreshnessBadge: true,
+        }}
         playback={{
           onToggle: togglePlayCollection,
           isPlaying: isCurrentCollection && isPlaying,

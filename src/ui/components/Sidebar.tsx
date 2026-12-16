@@ -42,6 +42,7 @@ import {
   subscribeToLocalPlaylists,
 } from "../../player/localPlaylists";
 import { getAppSetting, setAppSetting } from "../../internal/appSettings";
+import { subscribeCacheInvalidation } from "../../internal/cache";
 import { resolveSidebarWidth, useSidebarMode } from "../settings/sidebarMode";
 import { useHiddenPlaylistIds } from "../settings/hiddenPlaylists";
 import { usePinnedPlaylistIds } from "../settings/pinnedPlaylists";
@@ -803,6 +804,28 @@ export function Sidebar({
     ),
     [],
   );
+
+  useEffect(() => subscribeCacheInvalidation((event) => {
+    if (event.scope.type === "account") {
+      setLibraryFilter("");
+      setRecentPlaylistsRevision((revision) => revision + 1);
+      return;
+    }
+    if (
+      event.scope.type === "all"
+      || event.scope.type === "library"
+      || event.scope.type === "liked-songs"
+      || event.scope.type === "playlist"
+      || event.scope.type === "album"
+      || (event.scope.type === "category"
+        && (event.scope.category === "library"
+          || event.scope.category === "liked-songs"
+          || event.scope.category === "playlist"
+          || event.scope.category === "album"))
+    ) {
+      setRecentPlaylistsRevision((revision) => revision + 1);
+    }
+  }), []);
 
   useEffect(() => {
     if (!libraryState.library && !localPlaylists.length) return;

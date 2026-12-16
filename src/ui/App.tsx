@@ -81,7 +81,10 @@ import {
   removeAppSetting,
   setAppSetting,
 } from "../internal/appSettings";
-import { clearCache } from "../internal/cache";
+import { cacheStore, clearCache, subscribeCacheInvalidation, trimCacheMemory } from "../internal/cache";
+import { trimArtworkBlobs } from "../internal/artworkCache";
+import { createMemoryTrimScheduler } from "../internal/memoryTrim";
+import { readCacheSettings } from "./settings/cacheSettings";
 import {
   Onboarding,
   OnboardingCompleteToast,
@@ -102,7 +105,7 @@ import {
   getCurrentWindow,
   primaryMonitor,
 } from "@tauri-apps/api/window";
-import { logInternalWarn } from "../internal/logging";
+import { logInternalInfo, logInternalWarn } from "../internal/logging";
 import { PhysicalPosition } from "@tauri-apps/api/dpi";
 import {
   destroyMiniPlayerWindow,
@@ -229,6 +232,77 @@ function stripNavigationHistory(tab: Tab): Tab {
   const { navigationHistory, ...sessionTab } = tab;
   void navigationHistory;
   return sessionTab;
+}
+
+function normalizeCollectionId(id: string): string {
+  return id.replace(/^VL/, "");
+}
+
+function samePlaylistMetadata(left: Playlist, right: Playlist): boolean {
+  return left.id === right.id
+    && left.title === right.title
+    && left.owner === right.owner
+    && left.artworkUrl === right.artworkUrl
+    && left.description === right.description
+    && left.isEditable === right.isEditable
+    && left.isSaved === right.isSaved;
+}
+
+function reconcileTabsWithLibrary(
+  tabs: Tab[],
+  library: ReturnType<typeof libraryController.getState>["library"],
+): Tab[] {
+  if (!library) return tabs;
+  const playlistById = new Map(
+    library.playlists.map((item) => [normalizeCollectionId(item.id), item]),
+  );
+
+  const matchPlaylist = (playlist: Playlist | undefined): Playlist | undefined => {
+    if (!playlist || playlist.kind === "local") return playlist;
+    const isLiked = playlist.kind === "liked-songs" || normalizeCollectionId(playlist.id) === "LM";
+    const matched = isLiked
+      ? library.likedSongsPlaylist
+      : playlistById.get(normalizeCollectionId(playlist.id));
+    if (!matched) return playlist;
+    const next = { ...playlist, ...matched, id: playlist.id };
+    return samePlaylistMetadata(playlist, next) ? playlist : next;
+  };
+
+  let anyChanged = false;
+  const nextTabs = tabs.map((tab) => {
+    const nextPlaylist = matchPlaylist(tab.playlist);
+    let historyChanged = false;
+    const nextBack = tab.navigationHistory?.back.map((entry) => {
+      const updated = matchPlaylist(entry.playlist);
+      if (updated === entry.playlist) return entry;
+      historyChanged = true;
+      return { ...entry, playlist: updated };
+    });
+    const nextForward = tab.navigationHistory?.forward.map((entry) => {
+      const updated = matchPlaylist(entry.playlist);
+      if (updated === entry.playlist) return entry;
+      historyChanged = true;
+      return { ...entry, playlist: updated };
+    });
+
+    if (nextPlaylist === tab.playlist && !historyChanged) {
+      return tab;
+    }
+
+    anyChanged = true;
+    return {
+      ...tab,
+      playlist: nextPlaylist,
+      navigationHistory: tab.navigationHistory
+        ? {
+            back: nextBack ?? tab.navigationHistory.back,
+            forward: nextForward ?? tab.navigationHistory.forward,
+          }
+        : undefined,
+    };
+  });
+
+  return anyChanged ? nextTabs : tabs;
 }
 
 async function placeMiniPlayerAtBottomCenter(miniWin: WebviewWindow) {
@@ -908,6 +982,24 @@ export default function App() {
       playerUIStore.setLyricsOpen(false);
     }
   }, [playerState.currentTrack, playerUIState.isLyricsOpen]);
+
+  useEffect(() => {
+    setTabs((prevTabs) => reconcileTabsWithLibrary(prevTabs, libraryState.library));
+  }, [libraryState.library]);
+
+  useEffect(() => subscribeCacheInvalidation((event) => {
+    if (
+      event.scope.type === "all"
+      || event.scope.type === "account"
+      || event.scope.type === "library"
+      || event.scope.type === "liked-songs"
+      || event.scope.type === "playlist"
+    ) {
+      setTabs((prevTabs) =>
+        reconcileTabsWithLibrary(prevTabs, libraryController.getState().library),
+      );
+    }
+  }), []);
 
   const handleNavigateAlbum = (album: Album) => {
     playerUIStore.setLyricsOpen(false);
@@ -1858,6 +1950,55 @@ useEffect(() => {
   const cleanup = setup();
   return () => { cleanup.then(fn => fn?.()); };
 }, []);
+
+useEffect(() => {
+  const scheduler = createMemoryTrimScheduler({
+    isEnabled: () => readCacheSettings().trimMemoryOnMinimize,
+    onTrim: (reason) => {
+      logInternalInfo("memory.trim", {
+        reason,
+        lowMemoryMode: cacheStore.isLowMemoryMode(),
+      });
+      trimArtworkBlobs();
+      libraryController.trimMemory();
+      void trimCacheMemory({ aggressive: true });
+    },
+  });
+
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === "hidden") {
+      scheduler.onVisibilityHidden();
+    } else {
+      scheduler.onVisibilityVisible();
+    }
+  };
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+
+  let disposed = false;
+  let unlisteners: Array<() => void> = [];
+  const setup = async () => {
+    const registered = await Promise.all([
+      listen("main-window-minimized", () => scheduler.onMinimized()),
+      listen("main-window-trim-memory", () => scheduler.onMinimized()),
+      listen("main-window-hidden", () => scheduler.onHiddenToTray()),
+      listen("main-window-backgrounded", () => scheduler.onBackgrounded()),
+      listen("window-focused", () => scheduler.onFocused()),
+    ]);
+    if (disposed) {
+      for (const unlisten of registered) unlisten();
+      return;
+    }
+    unlisteners = registered;
+  };
+  void setup();
+
+  return () => {
+    disposed = true;
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+    for (const unlisten of unlisteners) unlisten();
+    scheduler.dispose();
+  };
+}, []);
 useEffect(() => {
   let lastTrackId: string | null = null;
   let lastStatus: string | null = null;
@@ -2137,6 +2278,7 @@ useEffect(() => {
             {activeTab?.view === "library" && (
               <LibraryPage
                 libraryState={libraryState}
+                libraryController={libraryController}
                 playerController={playerController}
                 onOpenAlbum={handleNavigateAlbum}
                 onOpenArtist={(artist) => handleNavigateArtist(artist)}

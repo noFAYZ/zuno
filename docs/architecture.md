@@ -20,6 +20,7 @@ flowchart TB
     UI["React UI<br/>src/ui/**"]
     STATE["Controllers + stores<br/>src/player/**"]
     DS["DataSource layer<br/>src/datasource/**"]
+    CP["Cache policy + bounded memory<br/>src/internal/cache/**"]
     IFRAME["Two hidden IFrame decks<br/><i>or</i> an &lt;audio&gt; element<br/><i>or</i> nothing — Rust plays it"]
   end
 
@@ -29,7 +30,7 @@ flowchart TB
 
   subgraph Rust["Tauri backend (src-tauri/src/**)"]
     CMD["Tauri commands"]
-    CACHE["File cache (LRU)"]
+    CACHE["Indexed disk cache<br/>data-cache-v2"]
     OFF["Offline audio store"]
     SET["settings-v1.json"]
     KEY["OS keyring / encrypted session"]
@@ -44,8 +45,9 @@ flowchart TB
   end
 
   UI --> STATE --> DS
+  DS -->|scoped keys + freshness policy| CP
   STATE --> IFRAME
-  DS -->|invoke| CMD
+  CP -->|invoke| CMD
   UI -->|invoke| CMD
   MP <-->|Tauri events| UI
   CMD --> CACHE & OFF & SET & KEY & HTTP & MEDIA & TRAY & RPC & LFM & SRV & SND & WATCH
@@ -75,6 +77,10 @@ Four rules explain most of the design:
    track then never touches the network.
 4. **Every piece of durable state has two homes**: `localStorage` (synchronous, drives the UI)
    and a Rust-owned JSON file (survives WebView data wipes). See §6.
+5. **Cache freshness is decided in TypeScript; cache durability is owned by Rust.** The frontend
+  scopes account data and applies category/profile policies; Rust maintains the indexed v2 disk
+  store, TTL metadata, category usage, and disk budget. Memory-only view/artwork caches are bounded
+  separately and can be trimmed when the window is minimized.
 
 ---
 
@@ -138,13 +144,13 @@ Alongside the source, `*.check.ts` files hold executable assertions for the non-
 
 | Module | Responsibility |
 |---|---|
-| `cache.ts` | Thin wrapper over the Rust file cache (`cache_get/set/stats/clear`). JSON in, JSON out. Default budget 4 GiB. |
+| `cache.ts` + `cache/` | `CacheStore` applies category freshness and retention policy, scopes in-memory memoization, and coordinates the Tauri backend. `policy.ts` owns profile windows; `requestGuard.ts` deduplicates requests, bounds foreground/background concurrency, and enforces 429/503 cooldowns; `boundedMemoryMap.ts` registers caches for shared trimming. Disk budget defaults to 512 MiB. |
 | `appSettings.ts` | `app_setting_get/set/remove` + `app_settings_clear`. Never throws (except `clear`). |
 | `durableLocalSetting.ts` | The localStorage ⇄ durable-settings mirroring helpers (`read/write/hydrateLocal{Boolean,Json}Setting`). Every settings module in `ui/settings/` is built on these. |
 | `logging.ts` | `logInternalDebug/Info/Warn/Error`. Redacts cookies, tokens, authorization headers and full URLs before forwarding to Rust via `frontend_log`, then also mirrors to the console. |
 | `updateChecker.ts` | `tauri-plugin-updater` wrapper; on macOS it degrades to a GitHub Releases API check (notify-only, no in-app install). 24 h per-version snooze in localStorage. |
 | `releaseNote.ts` | The one-time "what's new" note, keyed to the installed version rather than a flag. |
-| `artworkCache.ts` | Remembers which artwork candidate URL actually loaded, per source URL, so remounts don't rewalk the fallback chain. Hydrated before React mounts. |
+| `artworkCache.ts` | Remembers the loaded artwork resolution and owns proxied blob URLs under a byte budget. Hydrated before React mounts; blob URLs are revoked when trimmed. |
 | `audioQuality.ts` | Streaming and download quality caps, set independently. |
 | `lyricsSourcePreference.ts` | Which lyric provider is promoted to the front of the race. A preference, not a restriction. |
 | `base64.ts` | Byte-oriented base64 for binary payloads crossing IPC (`btoa` is Latin-1 only). |
@@ -177,16 +183,31 @@ playback path.
 | `translate.ts` | Lyric translation through Google's keyless `translate_a` endpoint. Every failure is normal: a miss returns null and the caller shows the original words. |
 | `youtube/YouTubeDataSource.ts` | **Dead code.** Older non-Music implementation, no longer imported anywhere (see §9). |
 
-Caching inside the data source is a consistent stale-while-revalidate pattern:
+`youtube/cacheScope.ts` derives a guest or account/channel scope and prefixes account-specific
+keys with `acct:<scope>:`. That prevents cached library and playlist responses from crossing
+account changes. Mutation epochs and cache invalidation events also stop late requests from
+repopulating entries after a mutation, clear, or scope change.
+
+Caching inside the data source follows category and profile policy rather than one fixed
+stale-while-revalidate interval:
 
 ```
-getX() → read cache → if usable, return it and kick off a background refresh
-                    → else await refresh, write cache, return
-refresh promises are deduped per key in a Map so concurrent callers share one request
+fresh entry       → return without a request
+stale entry       → return immediately; eligible categories may refresh in the background
+expired / missing → deduplicated foreground request
+request failure   → return retained data when the caller permits fallback
 ```
 
-Cache keys are versioned strings (`youtube-music:library:v5`, `youtube-music:track:v1:<id>`,
-`lyrics:synced:v2:<id>`, …); bumping the version is how you invalidate a schema change.
+`eco`, `balanced`, and `fresh` tune category freshness windows, retention, background refresh, and
+request concurrency. `eco` disables automatic background refresh and lowers concurrency. Explicit
+refreshes still obey the shared 429/503 cooldown. `search` and `browse` can be disabled as privacy
+categories; disabling them clears existing entries and blocks future reads/writes. The one-time
+v2 cleanup removes old unscoped account/discovery keys, while the separate v1 migration imports only
+reusable public tracks, lyrics, and translations and leaves v1 untouched.
+
+Cache keys remain versioned (`youtube-music:library:v5`, `youtube-music:track:v1:<id>`,
+`lyrics:synced:v2:<id>`, …); bumping the version is how schema changes are invalidated. The account
+prefix wraps these keys without changing their category matching.
 
 ### 3.3 `player/` — playback and app state
 
@@ -257,6 +278,7 @@ main.tsx
                 queuePanel, tray, audioQuality, audioEngineMode, lastFm, discord, sidebar,
                 keyboardShortcuts, toolbarItems, homeSections, playbackSettings, playHistory,
                 sessionRestore ])
+  hydratePaperPcMode() → hydrateCacheSettings()  // applies profile and memory budgets after mode
   DiscordRpcService.init()
   window error / unhandledrejection hooks
   createRoot().render(<StrictMode><ErrorBoundary><App/></ErrorBoundary></StrictMode>)
@@ -411,7 +433,8 @@ while `loadTrack`/`playTrackById` first *claim* the focused tab as the new owner
 |---|---|---|
 | Durable app settings | `<app_data_dir>/settings-v1.json` (Rust, mutex-guarded) | Mirror of every UI setting: theme, shortcuts, window geometry, mini-player position, sidebar mode, toolbar/home-section toggles, audio quality, tray, onboarding flags |
 | localStorage | WebView profile | Same settings (fast path) + session, play history, local playlists, playlist membership, offline manifest, recent playlists, recent searches, update snoozes |
-| Data cache | `<app_cache_dir>/data-cache-v1/entries/<fnv1a>.json` | Library, playlists, albums, artists, tracks, browse pages, lyrics, search results. LRU-evicted to a configurable budget (default 4 GiB) |
+| Data cache | `<app_cache_dir>/data-cache-v2/entries/<hash>.json` + `index.bin` + `settings.json` | Category-tagged metadata with freshness/retention policy in TypeScript and indexed TTL/LRU eviction in Rust. Default disk budget 512 MiB; account-specific keys are scoped. The v1 directory remains available for explicit migration/deletion. |
+| In-memory cache | Frontend process | Bounded JSON memo, view/continuation caches, and artwork resolution/blob caches. Shared trim runs on minimize/hide; Paper-PC uses lower budgets. |
 | Offline audio | `<app_data_dir>/offline-audio-v1/<trackId>.bin` | Downloaded track bytes. The frontend keeps the metadata manifest in localStorage and reconciles it against `offline_audio_list`. Pruned oldest-first to a configurable ceiling (default 8 GiB) |
 | In-memory media bodies | `MediaServer.items`, Rust process | The audio currently playing and the one preloaded. Hard cap of 3 entries, coldest evicted — see [backend.md](./backend.md) §3 |
 | Secrets | OS keyring (`com.ytmusicdock.app`) — plus an AES-GCM file on macOS | YouTube cookie header, Last.fm session key |
