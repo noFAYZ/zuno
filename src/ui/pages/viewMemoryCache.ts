@@ -93,6 +93,20 @@ export function canCommitScopedResult(requestScope: string, currentScope = getAc
   return currentScope === requestScope;
 }
 
+export function canCommitSuggestionLoad(
+  requestId: number,
+  currentRequestId: number,
+  requestScope: string,
+  currentScope = getActiveCacheScope(),
+  expectedEpoch?: number,
+  currentEpoch?: number,
+): boolean {
+  if (expectedEpoch !== undefined && currentEpoch !== undefined && expectedEpoch !== currentEpoch) {
+    return false;
+  }
+  return requestId === currentRequestId && canCommitScopedResult(requestScope, currentScope);
+}
+
 export function createArtistPageMemoryStore() {
   const map = new BoundedMemoryMap<ArtistPage>({
     maxEntries: ARTIST_PAGE_MAX_ENTRIES,
@@ -142,40 +156,68 @@ export function createSuggestionMemoryStore() {
     maxEntries: SUGGESTION_MAX_ENTRIES,
     lowMemoryMaxEntries: SUGGESTION_LOW_MEMORY_ENTRIES,
   });
-  registerMemoryCache(cache);
   const loads = new Map<string, Promise<Track[]>>();
+  let invalidationEpoch = 0;
+
+  const clearAll = () => {
+    invalidationEpoch += 1;
+    cache.clear();
+    loads.clear();
+  };
+
+  const unregister = registerMemoryCache({
+    clear: clearAll,
+    deleteByPrefix: (prefix) => {
+      invalidationEpoch += 1;
+      for (const key of [...loads.keys()]) {
+        if (key.startsWith(prefix)) loads.delete(key);
+      }
+      return cache.deleteByPrefix(prefix);
+    },
+    setLowMemoryMode: (enabled) => cache.setLowMemoryMode(enabled),
+    trim: (aggressive) => cache.trim(aggressive),
+  });
 
   const unsubscribe = subscribeCacheInvalidation((event) => {
-    if (event.scope.type === "all" || event.scope.type === "account") {
-      cache.clear();
-      loads.clear();
-      return;
-    }
-    if (event.scope.type === "category" && event.scope.category === "recommendations") {
-      cache.clear();
+    if (
+      event.scope.type === "all"
+      || event.scope.type === "account"
+      || (event.scope.type === "category" && event.scope.category === "recommendations")
+    ) {
+      clearAll();
     }
   });
 
   return {
     cache,
     loads,
+    getEpoch(): number {
+      return invalidationEpoch;
+    },
     get(key: string): Track[] | undefined {
       return cache.get(key);
     },
     has(key: string): boolean {
       return cache.has(key);
     },
-    setIfScopeCurrent(key: string, requestScope: string, tracks: Track[], online: boolean): boolean {
+    setIfScopeCurrent(
+      key: string,
+      requestScope: string,
+      tracks: Track[],
+      online: boolean,
+      expectedEpoch?: number,
+    ): boolean {
+      if (expectedEpoch !== undefined && expectedEpoch !== invalidationEpoch) return false;
       if (!online || !canCommitScopedResult(requestScope)) return false;
       cache.set(key, tracks);
       return true;
     },
     clear(): void {
-      cache.clear();
-      loads.clear();
+      clearAll();
     },
     dispose(): void {
       unsubscribe();
+      unregister();
     },
   };
 }

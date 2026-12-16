@@ -19,9 +19,9 @@ import { TrackRow } from "../components/TrackRow";
 import { useNowPlaying } from "../hooks/useNowPlaying";
 import { isOnline, useOnline } from "../../internal/connectivity";
 import { useOfflineEntries } from "../../player/offlineStore";
-import { subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
+import { getActiveCacheScope, subscribeCacheInvalidation, useActiveCacheScope } from "../../internal/cache";
 import {
-  canCommitScopedResult,
+  canCommitSuggestionLoad,
   makeSuggestionCacheKey,
   suggestionMemoryStore,
 } from "./viewMemoryCache";
@@ -197,6 +197,7 @@ export function HomePage({
 
     const loadId = ++loadIdRef.current;
     const requestScope = accountScope;
+    const requestEpoch = suggestionMemoryStore.getEpoch();
     setSuggestions([]);
     setIsLoadingSuggestions(true);
 
@@ -230,15 +231,26 @@ export function HomePage({
     }
 
     void loadPromise.then((loadedSuggestions) => {
-      // A load that lost the network or crossed an account switch is not worth keeping.
+      const canCommit = canCommitSuggestionLoad(
+        loadId,
+        loadIdRef.current,
+        requestScope,
+        getActiveCacheScope(),
+        requestEpoch,
+        suggestionMemoryStore.getEpoch(),
+      );
+      if (suggestionMemoryStore.loads.get(suggestionCacheKey) === loadPromise) {
+        suggestionMemoryStore.loads.delete(suggestionCacheKey);
+      }
+      if (!canCommit) return;
+
       suggestionMemoryStore.setIfScopeCurrent(
         suggestionCacheKey,
         requestScope,
         loadedSuggestions,
         isOnline(),
+        requestEpoch,
       );
-      suggestionMemoryStore.loads.delete(suggestionCacheKey);
-      if (loadId !== loadIdRef.current || !canCommitScopedResult(requestScope)) return;
       setSuggestions(loadedSuggestions);
       setIsLoadingSuggestions(false);
     });

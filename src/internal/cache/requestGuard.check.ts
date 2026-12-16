@@ -178,6 +178,38 @@ async function main() {
   await queuedFg;
   equal(fgRan, true, "queued foreground task dispatches once cooldown expires");
 
+  const cancellableGuard = new RequestGuard({ maxConcurrent: 1, maxBackgroundConcurrent: 1 });
+  const heldSlot = deferred<void>();
+  const activeRequest = cancellableGuard.schedule(() => heldSlot.promise);
+  const controller = new AbortController();
+  let cancelledTaskRan = false;
+  const queuedRequest = cancellableGuard.schedule(async () => {
+    cancelledTaskRan = true;
+  }, { signal: controller.signal });
+  const queuedRejected = queuedRequest.then(() => false, () => true);
+  controller.abort();
+  equal(await queuedRejected, true, "canceling a waiting request stops it immediately");
+  equal(cancellableGuard.getActiveCounts().queued, 0, "The canceled request leaves the queue");
+  heldSlot.resolve();
+  await activeRequest;
+  equal(cancelledTaskRan, false, "cancelled request does not start when a slot opens");
+
+  // Cancelling a foreground request while waiting on rate-limit cooldown drops it immediately.
+  guard.recordRateLimit(5_000);
+  const cooldownController = new AbortController();
+  let cooldownCancelledRan = false;
+  const cooldownQueued = guard.schedule(async () => {
+    cooldownCancelledRan = true;
+  }, { priority: "foreground", signal: cooldownController.signal });
+  const cooldownRejected = cooldownQueued.then(() => false, () => true);
+  cooldownController.abort();
+  equal(await cooldownRejected, true, "canceling a cooldown-waiting request rejects immediately");
+  equal(guard.getActiveCounts().queued, 0, "canceled cooldown request leaves queue");
+  fakeNow += 6_000;
+  guard.flushCooldownIfReady();
+  await Promise.resolve();
+  equal(cooldownCancelledRan, false, "canceled cooldown request never dispatches after cooldown");
+
   // Overflow / multi-week Retry-After validation and chunked timer scheduling.
   equal(parseRetryAfterMs("9".repeat(400), fakeNow), null, "numeric overflow Retry-After returns null");
   const scheduledDelays: number[] = [];

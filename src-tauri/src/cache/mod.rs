@@ -221,6 +221,10 @@ fn cache_error(message: impl Into<String>) -> CommandError {
     }
 }
 
+fn log_cache_command_error(action: &str, error: &CommandError) {
+    eprintln!("[internal][tauri][error] {action}: {}", error.message);
+}
+
 fn cache_root(app: &AppHandle) -> Result<PathBuf, CommandError> {
     app.path()
         .app_cache_dir()
@@ -502,10 +506,20 @@ impl CacheState {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(INDEX_FLUSH_DEBOUNCE).await;
             state.flush_scheduled.store(false, Ordering::Release);
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let _ = state.flush_index_to_disk(&root_dir);
+            let flush_state = Arc::clone(&state);
+            match tauri::async_runtime::spawn_blocking(move || {
+                flush_state.flush_index_to_disk(&root_dir)
             })
-            .await;
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    log_cache_command_error("cache background index flush failed", &error)
+                }
+                Err(error) => eprintln!(
+                    "[internal][tauri][error] cache background flush task failed: {error}"
+                ),
+            }
         });
     }
 
@@ -983,7 +997,9 @@ impl CacheState {
         })?;
         let _ = self.remove_targets_sync(root_dir, &entries_dir, targets)?;
         let stats = self.stats_sync(root_dir)?;
-        let _ = self.flush_index_to_disk(root_dir);
+        if let Err(error) = self.flush_index_to_disk(root_dir) {
+            log_cache_command_error("cache category index flush failed", &error);
+        }
         Ok(stats)
     }
 
@@ -998,40 +1014,55 @@ impl CacheState {
             .filter(|c| !c.is_empty())
             .collect();
 
-        let to_clear = {
+        let (to_clear, committed_stats) = {
+            self.ensure_initialized_for_root(root_dir.to_path_buf())?;
             let _settings_guard = self
                 .settings_lock
                 .lock()
                 .map_err(|_| cache_error("cache settings lock unavailable"))?;
-            let max_bytes = self.with_inner(root_dir.to_path_buf(), |inner| inner.max_bytes)?;
+            let mut inner_guard = self
+                .inner
+                .lock()
+                .map_err(|_| cache_error("cache lock unavailable"))?;
+            let inner = inner_guard
+                .as_mut()
+                .ok_or_else(|| cache_error("cache state missing after initialization"))?;
             let settings_path = root_dir.join("settings.json");
             // Persist before publishing in-memory changes so failed disk writes never diverge.
-            write_settings_atomic(&settings_path, max_bytes, &normalized)?;
+            write_settings_atomic(&settings_path, inner.max_bytes, &normalized)?;
 
-            self.with_inner(root_dir.to_path_buf(), |inner| {
-                let mut changed_disabled = Vec::new();
-                for category in &normalized {
-                    inner.bump_category_generation(category);
-                    changed_disabled.push(category.clone());
-                }
-                inner.disabled_categories = normalized.clone();
-                changed_disabled
-            })?
+            let mut changed_disabled = Vec::new();
+            for category in &normalized {
+                inner.bump_category_generation(category);
+                changed_disabled.push(category.clone());
+            }
+            inner.disabled_categories = normalized.clone();
+            let committed_stats = CacheStats {
+                max_bytes: inner.max_bytes,
+                used_bytes: inner.index.total_bytes(),
+                entry_count: inner.index.len(),
+                writable: !inner.read_only_fallback,
+                write_error: inner.write_error.clone(),
+            };
+            (changed_disabled, committed_stats)
         };
 
-        let mut first_clear_error: Option<CommandError> = None;
         for category in to_clear {
             if let Err(error) = self.clear_category_sync(root_dir, &category) {
-                if first_clear_error.is_none() {
-                    first_clear_error = Some(error);
-                }
+                eprintln!(
+                    "[internal][tauri][error] cache disabled-category cleanup failed category={category} error={}",
+                    error.message
+                );
             }
         }
-        if let Some(error) = first_clear_error {
-            return Err(error);
-        }
 
-        self.stats_sync(root_dir)
+        match self.stats_sync(root_dir) {
+            Ok(stats) => Ok(stats),
+            Err(error) => {
+                log_cache_command_error("cache stats refresh after privacy update failed", &error);
+                Ok(committed_stats)
+            }
+        }
     }
 
     fn stats_sync(&self, root_dir: &Path) -> Result<CacheStats, CommandError> {
@@ -1085,7 +1116,9 @@ impl CacheState {
         }
         let _ = self.evict_to_budget_sync(root_dir, &entries_dir, Some(max_bytes), now_ms)?;
         let stats = self.stats_sync(root_dir)?;
-        let _ = self.flush_index_to_disk(root_dir);
+        if let Err(error) = self.flush_index_to_disk(root_dir) {
+            log_cache_command_error("cache max-size index flush failed", &error);
+        }
         Ok(stats)
     }
 
@@ -2063,6 +2096,47 @@ mod tests {
             .with_inner(root.clone(), |inner| inner.disabled_categories.clone())
             .unwrap();
         assert_eq!(actual_disabled, expected_disabled);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_categories_succeeds_and_persists_when_cleanup_fails() {
+        let root = temp_root("disable-cleanup-fail");
+        let store = CacheState::default();
+        let search_key = "acct:a:youtube-music:search:v1:stuck";
+
+        store
+            .set_entry_sync(
+                &root,
+                search_key.into(),
+                r#"["hit"]"#.into(),
+                Some("search".into()),
+                None,
+                100,
+            )
+            .unwrap();
+
+        // Replace the entry file with a directory so `clear_category_sync` fails to unlink it.
+        let search_path = entry_path(&root.join("entries"), search_key);
+        fs::remove_file(&search_path).unwrap();
+        fs::create_dir_all(&search_path).unwrap();
+
+        // Persisting the privacy setting still succeeds so frontend and backend stay aligned.
+        store
+            .set_disabled_categories_sync(&root, vec!["search".into()])
+            .unwrap();
+
+        let (_, disk_disabled) = read_settings_from_disk(&root.join("settings.json"));
+        assert!(disk_disabled.contains("search"));
+        let mem_disabled = store
+            .with_inner(root.clone(), |inner| inner.disabled_categories.clone())
+            .unwrap();
+        assert!(mem_disabled.contains("search"));
+        assert!(store
+            .get_entry_meta_sync(&root, search_key, 200, false)
+            .unwrap()
+            .is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

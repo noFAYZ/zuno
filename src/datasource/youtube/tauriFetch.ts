@@ -235,15 +235,38 @@ export async function tauriFetch(input: RequestInfo | URL, init?: TauriFetchInit
   const guardedYouTubeCall = isYouTubeGuardedUrl(url);
 
   const dispatch = async () => {
+    signal?.throwIfAborted();
     const request = invoke<ArrayBuffer>("proxy_http_request", {
       input: { url, method, headers, body_base64, timeout_ms: init?.timeoutMs },
     });
     // Rust finishes the request either way; an abort only stops the caller waiting on it.
-    const frame = await (signal
-      ? Promise.race([request, new Promise<never>((_, reject) => {
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-      })])
-      : request);
+    let frame: ArrayBuffer;
+    if (signal) {
+      let onAbort: (() => void) | undefined;
+      try {
+        frame = await Promise.race([
+          request,
+          new Promise<never>((_, reject) => {
+            onAbort = () =>
+              reject(
+                signal.reason
+                  ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" }),
+              );
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (onAbort) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
+    } else {
+      frame = await request;
+    }
     const decoded = decodeFrame<ProxyHttpMeta>(frame);
 
     if (guardedYouTubeCall) {
@@ -261,6 +284,7 @@ export async function tauriFetch(input: RequestInfo | URL, init?: TauriFetchInit
       ? await youtubeRequestGuard.schedule(dispatch, {
           priority: init?.guardPriority ?? "foreground",
           waitOnRateLimit: init?.waitOnRateLimit,
+          signal,
         })
       : await dispatch();
 

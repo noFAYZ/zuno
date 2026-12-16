@@ -168,6 +168,23 @@ async function main() {
   store.bumpPrefixEpoch("acct:a:");
   equal(store.isKeyEpochCurrent(acctKey, acctEpoch), false, "prefix bump invalidates matching key epoch");
 
+  const failingInvalidateBackend: CacheBackend = {
+    ...mem.backend,
+    async invalidatePrefix() {
+      throw new Error("simulated prefix invalidation failure");
+    },
+  };
+  const failingInvalidateStore = new CacheStore(failingInvalidateBackend, () => fakeNow, {
+    registerWithGlobalTrim: false,
+  });
+  let invalidationRejected = false;
+  try {
+    await failingInvalidateStore.invalidatePrefix("legacy:");
+  } catch {
+    invalidationRejected = true;
+  }
+  equal(invalidationRejected, true, "failed prefix invalidation rejects for caller retry");
+
   // 5. In-flight backend.set outliving a mutation epoch & deferred getMeta privacy race.
   const gatedBackend: CacheBackend = { ...mem.backend };
   const raceStore = new CacheStore(gatedBackend, () => fakeNow, { registerWithGlobalTrim: false });

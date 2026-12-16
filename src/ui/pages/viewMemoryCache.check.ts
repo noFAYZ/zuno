@@ -6,6 +6,7 @@ export {};
 
 import type { ArtistPage, Track } from "../../datasource/types";
 import {
+  clearAllRegisteredMemoryCaches,
   emitCacheInvalidation,
   setActiveCacheScope,
   setCacheLowMemoryMode,
@@ -20,6 +21,7 @@ import {
   PLAYLIST_RESUME_MAX_ENTRIES,
   SUGGESTION_LOW_MEMORY_ENTRIES,
   SUGGESTION_MAX_ENTRIES,
+  canCommitSuggestionLoad,
   canCommitScopedResult,
   createArtistPageMemoryStore,
   createPlaylistResumeMemoryStore,
@@ -165,6 +167,15 @@ setActiveCacheScope("acct-2");
 emitCacheInvalidation({ type: "account", accountId: "acct-2" }, "account-switch");
 
 equal(suggestionStore.loads.size, 0, "account switch clears pending suggestionLoads map");
+const accountInvalidationEpoch = suggestionStore.getEpoch();
+suggestionStore.loads.set(oldHomeKey, homeLoad);
+emitCacheInvalidation({ type: "category", category: "recommendations" }, "clear");
+equal(
+  suggestionStore.getEpoch(),
+  accountInvalidationEpoch + 1,
+  "recommendation invalidation advances the suggestion epoch",
+);
+equal(suggestionStore.loads.size, 0, "recommendation invalidation clears pending loads");
 
 resolveHomeLoad([makeTrack("old-rec-1")]);
 const oldTracks = await homeLoad;
@@ -172,6 +183,37 @@ equal(
   canCommitScopedResult(oldHomeScope),
   false,
   "Home UI guard rejects stale-scope setSuggestions even if loadId has not bumped yet",
+);
+equal(
+  canCommitSuggestionLoad(1, 2, "acct-2"),
+  false,
+  "Home UI and memory guards reject a stale load id before committing",
+);
+const preClearEpoch = suggestionStore.getEpoch();
+const preClearKey = makeSuggestionCacheKey("acct-2", "tab-clear", ["t9"], "ready");
+suggestionStore.clear();
+equal(
+  canCommitSuggestionLoad(1, 1, "acct-2", "acct-2", preClearEpoch, suggestionStore.getEpoch()),
+  false,
+  "Home UI guard rejects stale epoch even before React bumps loadIdRef",
+);
+equal(
+  suggestionStore.setIfScopeCurrent(preClearKey, "acct-2", oldTracks, true, preClearEpoch),
+  false,
+  "Home memory cache rejects stale-epoch write after clear before loadIdRef bumps",
+);
+equal(suggestionStore.has(preClearKey), false, "cleared memory cache is not refilled by stale epoch");
+const beforeRegisteredClearEpoch = suggestionStore.getEpoch();
+clearAllRegisteredMemoryCaches();
+equal(
+  suggestionStore.getEpoch(),
+  beforeRegisteredClearEpoch + 1,
+  "clearing registered memory caches advances the suggestion epoch",
+);
+equal(
+  suggestionStore.setIfScopeCurrent(preClearKey, "acct-2", oldTracks, true, beforeRegisteredClearEpoch),
+  false,
+  "Home memory cache rejects stale writes after a registered-cache clear",
 );
 equal(
   suggestionStore.setIfScopeCurrent(oldHomeKey, oldHomeScope, oldTracks, true),

@@ -1,4 +1,5 @@
 import { getAppSetting, setAppSetting } from "../../internal/appSettings";
+import { logInternalError } from "../../internal/logging";
 import {
   type CacheCategory,
   CacheStore,
@@ -78,7 +79,8 @@ export function ensureLegacyCacheMigrated(): Promise<void> {
         LEGACY_UNSCOPED_PREFIXES.map((prefix) => invalidateCachePrefix(prefix)),
       );
       await setAppSetting(CACHE_MIGRATION_SETTING_KEY, true);
-    } catch {
+    } catch (error) {
+      logInternalError("cache.legacyMigration failed", error);
       // Allow a subsequent call to retry if IPC/settings was temporarily unavailable.
       migrationPromise = null;
     }

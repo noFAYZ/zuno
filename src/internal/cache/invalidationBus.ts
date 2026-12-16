@@ -1,4 +1,5 @@
 import type { CacheInvalidationEvent, CacheInvalidationScope } from "./types";
+import { logInternalError } from "../logging";
 
 export type CacheInvalidationListener = (event: CacheInvalidationEvent) => void;
 
@@ -25,7 +26,11 @@ export function emitCacheInvalidation(
   for (const listener of [...listeners]) {
     try {
       listener(event);
-    } catch {
+    } catch (error) {
+      logInternalError("cache.invalidation listener failed", error, {
+        scope: scope.type,
+        reason,
+      });
       // One subscriber error must never prevent remaining views from invalidating.
     }
   }

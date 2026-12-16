@@ -24,6 +24,12 @@ interface QueuedTask {
   priority: RequestPriority;
   run: () => void;
   reject: (reason?: unknown) => void;
+  signal?: AbortSignal;
+  abortListener?: () => void;
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
 }
 
 const DEFAULT_MAX_CONCURRENT = 4;
@@ -163,6 +169,9 @@ export class RequestGuard {
     for (let idx = this.queue.length - 1; idx >= 0; idx -= 1) {
       if (this.queue[idx].priority === "background") {
         const [dropped] = this.queue.splice(idx, 1);
+        if (dropped.signal && dropped.abortListener) {
+          dropped.signal.removeEventListener("abort", dropped.abortListener);
+        }
         dropped.reject(new RateLimitCooldownError(remainingMs));
       }
     }
@@ -252,8 +261,11 @@ export class RequestGuard {
    */
   schedule<T>(
     task: () => Promise<T>,
-    options: { priority?: RequestPriority; waitOnRateLimit?: boolean } = {},
+    options: { priority?: RequestPriority; waitOnRateLimit?: boolean; signal?: AbortSignal } = {},
   ): Promise<T> {
+    if (options.signal?.aborted) {
+      return Promise.reject(abortReason(options.signal));
+    }
     const priority: RequestPriority = options.priority ?? "foreground";
     const remainingMs = this.getRateLimitRemainingMs();
     if (remainingMs > 0) {
@@ -261,7 +273,7 @@ export class RequestGuard {
         return Promise.reject(new RateLimitCooldownError(remainingMs));
       }
     }
-    return this.enqueue(priority, task);
+    return this.enqueue(priority, task, options.signal);
   }
 
   /**
@@ -300,9 +312,22 @@ export class RequestGuard {
     }
   }
 
-  private enqueue<T>(priority: RequestPriority, task: () => Promise<T>): Promise<T> {
+  private enqueue<T>(priority: RequestPriority, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortReason(signal));
+        return;
+      }
+
+      let queuedTask: QueuedTask | null = null;
       const execute = () => {
+        if (queuedTask?.abortListener) {
+          signal?.removeEventListener("abort", queuedTask.abortListener);
+        }
+        if (signal?.aborted) {
+          reject(abortReason(signal));
+          return;
+        }
         this.activeTotal += 1;
         if (priority === "background") {
           this.activeBackground += 1;
@@ -339,7 +364,21 @@ export class RequestGuard {
         return;
       }
 
-      const queued: QueuedTask = { priority, run: execute, reject };
+      const queued: QueuedTask = { priority, run: execute, reject, signal };
+      queuedTask = queued;
+      if (signal) {
+        queued.abortListener = () => {
+          const queuedIndex = this.queue.indexOf(queued);
+          if (queuedIndex === -1) return;
+          this.queue.splice(queuedIndex, 1);
+          signal.removeEventListener("abort", queued.abortListener!);
+          reject(abortReason(signal));
+          if (this.queue.length === 0 && this.rateLimitListeners.size === 0) {
+            this.clearCooldownTimer();
+          }
+        };
+        signal.addEventListener("abort", queued.abortListener, { once: true });
+      }
       if (priority === "foreground") {
         // Keep foreground interactions ahead of queued background SWR refreshes.
         const firstBackgroundIdx = this.queue.findIndex((item) => item.priority === "background");

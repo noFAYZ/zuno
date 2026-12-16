@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::CommandError;
@@ -15,6 +16,10 @@ const INDEX_VERSION: u32 = 1;
 /// Hard bound on deserialized key/category lengths so a corrupt file can never trigger huge allocations.
 const MAX_INDEX_KEY_BYTES: usize = MAX_CACHE_KEY_BYTES;
 const MAX_INDEX_RECORD_COUNT: usize = 500_000;
+/// Maximum size of `index.bin` read at startup. Larger files are rebuilt from cache entries.
+/// If the rebuilt index is still larger than this limit, it may be saved above the limit and rebuilt again next startup.
+/// The limit is set high enough, but shouldn't be exceeded unless by an unreasonable number of entries or very large keys/categories. The limit is enforced before reading the entire file into memory.
+const MAX_INDEX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// In-memory metadata for a cached entry on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,20 +90,62 @@ impl CacheIndex {
     /// and marks the rebuilt index dirty for persistence.
     pub fn load_or_rebuild(root_dir: &Path, entries_dir: &Path, now_ms: u64) -> Self {
         let index_path = Self::index_path(root_dir);
-        if let Ok(bytes) = fs::read(&index_path) {
-            if let Ok(index) = Self::decode(&bytes) {
-                return index;
+        let index_bytes = match fs::File::open(&index_path) {
+            Ok(file) => match file.metadata() {
+                Ok(metadata) if metadata.len() > MAX_INDEX_FILE_BYTES => {
+                    eprintln!(
+                        "[internal][tauri][error] cache index exceeds size limit bytes={} limit={MAX_INDEX_FILE_BYTES}",
+                        metadata.len()
+                    );
+                    None
+                }
+                Ok(_) => {
+                    let mut bytes = Vec::new();
+                    match file.take(MAX_INDEX_FILE_BYTES + 1).read_to_end(&mut bytes) {
+                        Ok(_) if bytes.len() as u64 <= MAX_INDEX_FILE_BYTES => Some(bytes),
+                        Ok(_) => {
+                            eprintln!(
+                                "[internal][tauri][error] cache index grew beyond size limit. limit={MAX_INDEX_FILE_BYTES}"
+                            );
+                            None
+                        }
+                        Err(error) => {
+                            eprintln!("[internal][tauri][error] cache index read failed: {error}");
+                            None
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[internal][tauri][error] cache index metadata failed: {error}");
+                    None
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                eprintln!("[internal][tauri][error] cache index open failed: {error}");
+                None
             }
-            eprintln!(
-                "[internal][tauri][warn] cache index corrupt or outdated, rebuilding from {}",
-                entries_dir.display()
-            );
+        };
+
+        if let Some(bytes) = index_bytes {
+            match Self::decode(&bytes) {
+                Ok(index) => return index,
+                Err(error) => eprintln!(
+                    "[internal][tauri][error] cache index decode failed: {}",
+                    error.message
+                ),
+            }
         }
 
         let mut rebuilt = Self::rebuild_from_dir(entries_dir, now_ms);
         // Persist immediately if there are entries or if a corrupt index file existed.
         if !rebuilt.records.is_empty() || index_path.exists() {
-            let _ = rebuilt.save_atomic(root_dir);
+            if let Err(error) = rebuilt.save_atomic(root_dir) {
+                eprintln!(
+                    "[internal][tauri][error] rebuilt cache index save failed: {}",
+                    error.message
+                );
+            }
         }
         rebuilt
     }
@@ -106,29 +153,58 @@ impl CacheIndex {
     /// Reconstructs the index by walking `entries_dir`, deleting any corrupt `.json` or leftover `.tmp` files.
     pub fn rebuild_from_dir(entries_dir: &Path, now_ms: u64) -> Self {
         let mut index = Self::new();
-        let Ok(entries) = fs::read_dir(entries_dir) else {
-            return index;
+        let entries = match fs::read_dir(entries_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return index,
+            Err(error) => {
+                eprintln!("[internal][tauri][error] cache entry directory scan failed: {error}");
+                return index;
+            }
         };
 
-        for dir_entry in entries.flatten() {
+        for dir_entry in entries {
+            let dir_entry = match dir_entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    eprintln!(
+                        "[internal][tauri][error] cache entry directory iteration failed: {error}"
+                    );
+                    continue;
+                }
+            };
             let path = dir_entry.path();
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
             if ext == "tmp" {
-                let _ = fs::remove_file(&path);
+                if let Err(error) = fs::remove_file(&path) {
+                    eprintln!(
+                        "[internal][tauri][warn] stale cache temp-file cleanup failed: {error}"
+                    );
+                }
                 continue;
             }
             if ext != "json" {
                 continue;
             }
 
-            let Ok(metadata) = dir_entry.metadata() else {
-                let _ = fs::remove_file(&path);
-                continue;
+            let metadata = match dir_entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    eprintln!("[internal][tauri][error] cache entry metadata failed: {error}");
+                    if let Err(remove_error) = fs::remove_file(&path) {
+                        eprintln!("[internal][tauri][error] unreadable cache entry cleanup failed: {remove_error}");
+                    }
+                    continue;
+                }
             };
             let Some(entry) = read_entry(&path) else {
-                let _ = fs::remove_file(&path);
+                eprintln!("[internal][tauri][error] corrupt cache entry discarded");
+                if let Err(error) = fs::remove_file(&path) {
+                    eprintln!(
+                        "[internal][tauri][error] corrupt cache entry cleanup failed: {error}"
+                    );
+                }
                 continue;
             };
             let accessed_ms = metadata
@@ -136,7 +212,12 @@ impl CacheIndex {
                 .map(system_time_to_ms)
                 .unwrap_or(now_ms);
             let record = IndexRecord::from_entry(&entry, metadata.len(), accessed_ms);
-            let _ = index.upsert(record);
+            if let Err(error) = index.upsert(record) {
+                eprintln!(
+                    "[internal][tauri][error] cache index rebuild record rejected: {}",
+                    error.message
+                );
+            }
         }
 
         index.dirty = true;
@@ -618,6 +699,38 @@ mod tests {
         // The rebuilt index was persisted cleanly and reloads intact.
         let reloaded = CacheIndex::load_or_rebuild(&root, &entries, 1_700_000_060_000);
         assert_eq!(reloaded.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_index_is_rejected_before_full_read_and_rebuilt() {
+        let root = temp_dir("oversized-index");
+        let entries = root.join("entries");
+        fs::create_dir_all(&entries).unwrap();
+
+        let key = "youtube-music:track:v1:survives";
+        let entry = CacheEntry::new(
+            key.to_string(),
+            r#"{"id":"survives"}"#.to_string(),
+            None,
+            1_700_000_000_000,
+            None,
+        );
+        write_entry_atomic(&entry_path(&entries, key), &entry).unwrap();
+
+        let index_path = CacheIndex::index_path(&root);
+        let oversized = fs::File::create(&index_path).unwrap();
+        oversized.set_len(MAX_INDEX_FILE_BYTES + 1).unwrap();
+        drop(oversized);
+
+        let rebuilt = CacheIndex::load_or_rebuild(&root, &entries, 1_700_000_050_000);
+        assert_eq!(rebuilt.len(), 1);
+        assert!(rebuilt.get(key).is_some());
+        assert!(
+            fs::metadata(&index_path).unwrap().len() <= MAX_INDEX_FILE_BYTES,
+            "rebuilt index should replace oversized file"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

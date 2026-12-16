@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { logInternalWarn } from "../logging";
+import { logInternalError } from "../logging";
 import { BoundedMemoryMap, clearAllRegisteredMemoryCaches, registerMemoryCache, setRegisteredMemoryCachesLowMemoryMode, trimAllRegisteredMemoryCaches } from "./boundedMemoryMap";
 import { emitCacheInvalidation } from "./invalidationBus";
 import { classifyFreshness, getCachePolicy, inferCacheCategory, isSensitivePrivacyCategory } from "./policy";
@@ -37,12 +37,11 @@ export interface CacheBackend {
 }
 
 function logCacheFailure(action: string, key: string, category: CacheCategory, error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
   if (isSensitivePrivacyCategory(category)) {
-    logInternalWarn(action, { category, keyRedacted: true, error: message });
+    logInternalError(action, error, { category, keyRedacted: true });
     return;
   }
-  logInternalWarn(action, { category, key, error: message });
+  logInternalError(action, error, { category, key });
 }
 
 export function createTauriCacheBackend(): CacheBackend {
@@ -278,6 +277,9 @@ export class CacheStore {
       }
       return stats;
     } catch (error) {
+      logInternalError("cache.setDisabledCategories failed", error, {
+        categories: [...nextSet],
+      });
       // Restore previous disabled categories if backend persistence failed so UI/store stay aligned.
       this.disabledCategories.clear();
       for (const category of previousDisabled) {
@@ -458,7 +460,12 @@ export class CacheStore {
           this.writable = false;
           this.writeError = result.writeError ?? this.writeError;
           if (firstNotice) {
-            logInternalWarn("cache.disk fallback to memory-only", { pathRedacted: true });
+            logCacheFailure(
+              "cache.disk fallback to memory-only",
+              key,
+              category,
+              new Error(this.writeError ?? "Cache backend became unwritable"),
+            );
           }
           // Re-check privacy/epoch before memoizing so an in-flight toggle cannot leak back in.
           if (this.disabledCategories.has(category) || !isWriteStillValid()) {
@@ -527,34 +534,57 @@ export class CacheStore {
     try {
       return await this.backend.invalidatePrefix(prefix);
     } catch (error) {
-      logInternalWarn("cache.invalidatePrefix failed", {
+      logInternalError("cache.invalidatePrefix failed", error, {
         prefixRedacted: prefix.includes("search"),
-        error: error instanceof Error ? error.message : String(error),
+        prefix: prefix.includes("search") ? undefined : prefix,
       });
-      return 0;
+      throw error;
     }
   }
 
   async clearCategory(category: CacheCategory): Promise<CacheStats> {
     this.bumpCategoryEpoch(category);
-    const stats = await this.backend.clearCategory(category);
+    let stats: CacheStats;
+    try {
+      stats = await this.backend.clearCategory(category);
+    } catch (error) {
+      logInternalError("cache.clearCategory failed", error, { category });
+      throw error;
+    }
     emitCacheInvalidation({ type: "category", category }, "clear", this.now());
     return stats;
   }
 
   async getStats(): Promise<CacheStats> {
-    const stats = await this.backend.stats();
+    let stats: CacheStats;
+    try {
+      stats = await this.backend.stats();
+    } catch (error) {
+      logInternalError("cache.stats failed", error);
+      throw error;
+    }
     this.writable = stats.writable;
     this.writeError = stats.writeError;
     return stats;
   }
 
-  getCategoryStats(): Promise<CategoryCacheStats[]> {
-    return this.backend.categoryStats();
+  async getCategoryStats(): Promise<CategoryCacheStats[]> {
+    try {
+      return await this.backend.categoryStats();
+    } catch (error) {
+      logInternalError("cache.categoryStats failed", error);
+      throw error;
+    }
   }
 
   async setMaxBytes(maxBytes: number): Promise<CacheStats> {
-    const stats = await this.backend.setMaxBytes(maxBytes);
+    let stats: CacheStats;
+    try {
+      stats = await this.backend.setMaxBytes(maxBytes);
+    } catch (error) {
+      logInternalError("cache.setMaxBytes failed", error, { maxBytes });
+      throw error;
+    }
     this.writable = stats.writable;
     this.writeError = stats.writeError;
     return stats;
@@ -563,7 +593,13 @@ export class CacheStore {
   async clearAll(): Promise<CacheStats> {
     this.bumpAllEpochs();
     clearAllRegisteredMemoryCaches();
-    const stats = await this.backend.clearAll();
+    let stats: CacheStats;
+    try {
+      stats = await this.backend.clearAll();
+    } catch (error) {
+      logInternalError("cache.clearAll failed", error);
+      throw error;
+    }
     this.writable = stats.writable;
     this.writeError = stats.writeError;
     emitCacheInvalidation({ type: "all" }, "clear", this.now());
@@ -577,9 +613,7 @@ export class CacheStore {
     try {
       await this.backend.trimMemory();
     } catch (error) {
-      logInternalWarn("cache.trimMemory failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      logInternalError("cache.trimMemory failed", error);
     }
   }
 }
