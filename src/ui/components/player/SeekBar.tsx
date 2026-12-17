@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useHoverCapable } from "@/lib/hooks/use-hover-capable";
 import { cn, formatMinutesSeconds } from "@/lib/utils";
 import {
@@ -9,6 +10,7 @@ import {
 } from "../../../player/playerStore";
 import { useReduceMotion } from "../../settings/renderEffects";
 import {
+  computeSeekTooltipPlacement,
   pointerXToSeekTime,
   shouldHoldPendingSeek,
   timeToProgressPercent,
@@ -27,6 +29,8 @@ const IDLE_POLL_MS = 250;
 
 const KEYBOARD_STEP_SEC = 5;
 const KEYBOARD_PAGE_STEP_SEC = 15;
+const TOOLTIP_GAP_PX = 8;
+const TOOLTIP_VIEWPORT_MARGIN_PX = 8;
 const KEYBOARD_SEEK_KEYS = new Set([
   "ArrowLeft",
   "ArrowDown",
@@ -77,15 +81,51 @@ export function SeekBar() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [tooltipText, setTooltipText] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
   const dragSessionRef = useRef<DragSession | null>(null);
   const keyboardSeekRef = useRef<{ trackId: string; target: number } | null>(null);
   const pendingSeekRef = useRef<PendingSeek | null>(null);
+  const isHoveringRef = useRef(false);
+  const tooltipRatioRef = useRef(0);
   const displayedTimeRef = useRef(0);
   const durationRef = useRef(0);
   const trackIdRef = useRef<string | null>(trackId);
   trackIdRef.current = trackId;
+
+  const placeTooltip = useCallback(() => {
+    const inputEl = inputRef.current;
+    const tipEl = tooltipRef.current;
+    if (!inputEl || !tipEl) return;
+
+    const placed = computeSeekTooltipPlacement(
+      tooltipRatioRef.current,
+      inputEl.getBoundingClientRect(),
+      { width: tipEl.offsetWidth, height: tipEl.offsetHeight },
+      { width: window.innerWidth, height: window.innerHeight },
+      TOOLTIP_GAP_PX,
+      TOOLTIP_VIEWPORT_MARGIN_PX,
+    );
+    tipEl.style.left = `${placed.left}px`;
+    tipEl.style.top = `${placed.top}px`;
+    tipEl.style.transform = placed.placement === "above"
+      ? "translate(-50%, -100%)"
+      : "translate(-50%, 0)";
+  }, []);
+
+  const showTooltipAtTime = useCallback((time: number) => {
+    const nextDuration = durationRef.current;
+    tooltipRatioRef.current = timeToProgressPercent(time, nextDuration) / 100;
+    const nextLabel = formatTime(time);
+    setTooltipText((prev) => (prev === nextLabel ? prev : nextLabel));
+    placeTooltip();
+  }, [placeTooltip]);
+
+  const hideTooltip = useCallback(() => {
+    setTooltipText((prev) => (prev === null ? prev : null));
+  }, []);
 
   const setDisplayedTime = useCallback((time: number) => {
     const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
@@ -133,11 +173,13 @@ export function SeekBar() {
 
     if (!commit || session.trackId !== trackIdRef.current) {
       setDisplayedTime(playerController.getCurrentTime());
+      if (!isHoveringRef.current || !hoverCapable) hideTooltip();
       return;
     }
 
     commitSeek(session.trackId, session.target);
-  }, [commitSeek, setDisplayedTime]);
+    if (!isHoveringRef.current || !hoverCapable) hideTooltip();
+  }, [commitSeek, hideTooltip, hoverCapable, setDisplayedTime]);
 
   const abortActiveDrag = useCallback(() => {
     const session = dragSessionRef.current;
@@ -149,12 +191,13 @@ export function SeekBar() {
     const active = keyboardSeekRef.current;
     if (!active) return;
     keyboardSeekRef.current = null;
+    if (!isHoveringRef.current || !hoverCapable) hideTooltip();
     if (commit && active.trackId === trackIdRef.current) {
       commitSeek(active.trackId, active.target);
       return;
     }
     setDisplayedTime(playerController.getCurrentTime());
-  }, [commitSeek, setDisplayedTime]);
+  }, [commitSeek, hideTooltip, hoverCapable, setDisplayedTime]);
 
   const hasFiniteDuration = Number.isFinite(duration) && duration > 0;
   const isDisabled = !state.currentTrack || state.status === "loading" || !hasFiniteDuration;
@@ -169,22 +212,28 @@ export function SeekBar() {
     }
     keyboardSeekRef.current = null;
     pendingSeekRef.current = null;
+    isHoveringRef.current = false;
+    hideTooltip();
     setMeasuredDuration(playerController.getDuration());
     setDisplayedTime(playerController.getCurrentTime());
-  }, [setDisplayedTime, setMeasuredDuration, trackId]);
+  }, [hideTooltip, setDisplayedTime, setMeasuredDuration, trackId]);
 
   useEffect(() => {
     if (isDisabled) {
       abortActiveDrag();
       keyboardSeekRef.current = null;
+      isHoveringRef.current = false;
+      hideTooltip();
     }
-  }, [abortActiveDrag, isDisabled]);
+  }, [abortActiveDrag, hideTooltip, isDisabled]);
 
   // Cancel any stuck gesture if the window blurs or hides mid-scrub, and on unmount.
   useEffect(() => {
     const abortAll = () => {
+      isHoveringRef.current = false;
       abortActiveDrag();
       flushKeyboardSeek(false);
+      hideTooltip();
     };
     const handleVisibilityChange = () => {
       if (document.hidden) abortAll();
@@ -196,7 +245,36 @@ export function SeekBar() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       abortAll();
     };
-  }, [abortActiveDrag, flushKeyboardSeek]);
+  }, [abortActiveDrag, flushKeyboardSeek, hideTooltip]);
+
+  // Keep the portalled tooltip anchored when the window/bar moves or resizes, and re-measure
+  // once its text mounts or changes width (e.g., 59:59 -> 1:00:00).
+  useLayoutEffect(() => {
+    if (tooltipText === null || isDisabled) return;
+    placeTooltip();
+  }, [isDisabled, placeTooltip, tooltipText]);
+
+  useEffect(() => {
+    if (tooltipText === null || isDisabled) return;
+
+    const inputEl = inputRef.current;
+    const tipEl = tooltipRef.current;
+    const observer = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(placeTooltip)
+      : null;
+    if (inputEl && observer) observer.observe(inputEl);
+    if (tipEl && observer) observer.observe(tipEl);
+
+    window.addEventListener("resize", placeTooltip);
+    window.addEventListener("scroll", placeTooltip, true);
+    window.addEventListener("transitionend", placeTooltip, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", placeTooltip);
+      window.removeEventListener("scroll", placeTooltip, true);
+      window.removeEventListener("transitionend", placeTooltip, true);
+    };
+  }, [isDisabled, placeTooltip, tooltipText]);
 
   // Sync immediately when an external source (OS media controls, MiniPlayer, Lyrics) seeks.
   useEffect(() => {
@@ -263,20 +341,38 @@ export function SeekBar() {
     setIsDragging(true);
     trySetPointerCapture(event.currentTarget, event.pointerId);
     setDisplayedTime(target);
+    showTooltipAtTime(target);
   };
 
   const handleSeekMove = (event: React.PointerEvent<HTMLInputElement>) => {
     const session = dragSessionRef.current;
-    if (!session || session.pointerId !== event.pointerId) return;
-    if (session.trackId !== trackIdRef.current) {
-      finishDrag(event.currentTarget, event.pointerId, false);
+    if (session) {
+      if (session.pointerId !== event.pointerId) return;
+      if (session.trackId !== trackIdRef.current) {
+        finishDrag(event.currentTarget, event.pointerId, false);
+        return;
+      }
+
+      const rect = event.currentTarget.getBoundingClientRect();
+      const target = pointerXToSeekTime(event.clientX, rect.left, rect.width, durationRef.current);
+      session.target = target;
+      setDisplayedTime(target);
+      showTooltipAtTime(target);
       return;
     }
 
+    if (isDisabled || !hoverCapable || event.pointerType !== "mouse") return;
+    isHoveringRef.current = true;
     const rect = event.currentTarget.getBoundingClientRect();
-    const target = pointerXToSeekTime(event.clientX, rect.left, rect.width, durationRef.current);
-    session.target = target;
-    setDisplayedTime(target);
+    const hoverTime = pointerXToSeekTime(event.clientX, rect.left, rect.width, durationRef.current);
+    showTooltipAtTime(hoverTime);
+  };
+
+  const handlePointerLeave = () => {
+    isHoveringRef.current = false;
+    if (!dragSessionRef.current && !keyboardSeekRef.current) {
+      hideTooltip();
+    }
   };
 
   const handleInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -327,6 +423,7 @@ export function SeekBar() {
     const clamped = clampSeekTarget(next, max);
     keyboardSeekRef.current = { trackId: activeTrackId, target: clamped };
     setDisplayedTime(clamped);
+    showTooltipAtTime(clamped);
   };
 
   const handleKeyUp = (event: React.KeyboardEvent<HTMLInputElement>) => {
@@ -360,6 +457,7 @@ export function SeekBar() {
           onBlur={() => flushKeyboardSeek(true)}
           onPointerDown={handleSeekStart}
           onPointerMove={handleSeekMove}
+          onPointerLeave={handlePointerLeave}
           onPointerUp={(event) => finishDrag(event.currentTarget, event.pointerId, true)}
           onPointerCancel={(event) => finishDrag(event.currentTarget, event.pointerId, false)}
           onLostPointerCapture={(event) => finishDrag(event.currentTarget, event.pointerId, false)}
@@ -410,6 +508,20 @@ export function SeekBar() {
       <span className="min-w-10 shrink-0 text-xs tabular-nums text-muted-foreground">
         {formatTime(duration)}
       </span>
+
+      {tooltipText !== null && !isDisabled && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={tooltipRef}
+              role="tooltip"
+              aria-hidden="true"
+              className="pointer-events-none fixed z-50 whitespace-nowrap rounded-md bg-popover px-2 py-0.5 text-[11px] font-medium tabular-nums text-popover-foreground shadow-md ring-1 ring-border"
+            >
+              {tooltipText}
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

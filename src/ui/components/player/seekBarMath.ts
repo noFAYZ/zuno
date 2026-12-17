@@ -63,3 +63,70 @@ export function shouldHoldPendingSeek(
   if (!Number.isFinite(engineTime)) return true;
   return Math.abs(engineTime - pending.target) > toleranceSec;
 }
+
+export interface RectLike {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface SizeLike {
+  width: number;
+  height: number;
+}
+
+export interface ViewportBounds {
+  width: number;
+  height: number;
+}
+
+export interface TooltipPlacement {
+  left: number;
+  top: number;
+  placement: "above" | "below";
+}
+
+/**
+ * Computes fixed viewport coordinates for the seek preview pill, clamped on both axes so
+ * ancestor `overflow-hidden` shells or narrow windows never clip it.
+ */
+export function computeSeekTooltipPlacement(
+  ratio: number,
+  trackRect: RectLike,
+  tooltipSize: SizeLike,
+  viewport: ViewportBounds,
+  gap = 8,
+  margin = 8,
+): TooltipPlacement {
+  const safeRatio = clamp(ratio, 0, 1);
+  const trackWidth = Math.max(0, trackRect.width);
+  const trackHeight = Math.max(0, trackRect.height);
+  const tooltipWidth = Math.max(0, tooltipSize.width);
+  const tooltipHeight = Math.max(0, tooltipSize.height);
+  const viewportWidth = Math.max(0, viewport.width);
+  const viewportHeight = Math.max(0, viewport.height);
+
+  const halfWidth = tooltipWidth / 2;
+  const rawX = trackRect.left + safeRatio * trackWidth;
+  const minX = margin + halfWidth;
+  const maxX = Math.max(minX, viewportWidth - margin - halfWidth);
+  const left = clamp(rawX, minX, maxX);
+
+  const neededAbove = trackRect.top - gap - tooltipHeight;
+  if (neededAbove >= margin) {
+    return {
+      left,
+      top: trackRect.top - gap,
+      placement: "above",
+    };
+  }
+
+  const belowTop = trackRect.top + trackHeight + gap;
+  const maxBelowTop = Math.max(margin, viewportHeight - margin - tooltipHeight);
+  return {
+    left,
+    top: Math.min(belowTop, maxBelowTop),
+    placement: "below",
+  };
+}
