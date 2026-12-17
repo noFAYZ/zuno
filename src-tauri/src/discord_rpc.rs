@@ -43,18 +43,14 @@ impl DiscordRpcManager {
             return Ok(());
         }
 
-        match DiscordIpcClient::new(DISCORD_CLIENT_ID) {
-            Ok(mut client) => {
-                if let Err(e) = client.connect() {
-                    return Err(format!("Failed to connect to Discord: {}", e));
-                }
-                *client_lock = Some(client);
-                let mut connected = self.connected.lock().map_err(|e| e.to_string())?;
-                *connected = true;
-                Ok(())
-            }
-            Err(e) => Err(format!("Failed to create Discord client: {}", e)),
+        let mut client = DiscordIpcClient::new(DISCORD_CLIENT_ID);
+        if let Err(e) = client.connect() {
+            return Err(format!("Failed to connect to Discord: {}", e));
         }
+        *client_lock = Some(client);
+        let mut connected = self.connected.lock().map_err(|e| e.to_string())?;
+        *connected = true;
+        Ok(())
     }
 
     /// Update Discord presence with current track info

@@ -32,9 +32,9 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
 };
-// Unconditional: OsRng also backs generate_slot_id, used on every platform for account slot
+// Unconditional: SysRng also backs generate_slot_id, used on every platform for account slot
 // ids, not just the macOS-only encryption key it originally served.
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 
 #[cfg(target_os = "macos")]
 mod macos_media;
@@ -320,7 +320,9 @@ fn cookie_account_identity(cookie: &str) -> Option<String> {
 
 fn generate_slot_id() -> String {
     let mut bytes = [0_u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS RNG unavailable");
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -1719,7 +1721,11 @@ fn load_or_create_cookie_encryption_key() -> Result<[u8; 32], CommandError> {
         }
         Err(keyring::Error::NoEntry) => {
             let mut key = [0_u8; 32];
-            OsRng.fill_bytes(&mut key);
+            SysRng
+                .try_fill_bytes(&mut key)
+                .map_err(|error| CommandError {
+                    message: format!("OS RNG unavailable: {error}"),
+                })?;
             entry
                 .set_password(&STANDARD.encode(key))
                 .map_err(|error| CommandError {
@@ -1740,7 +1746,11 @@ fn save_youtube_music_cookie(app: &tauri::AppHandle, cookie: &str) -> Result<(),
         message: format!("session encryption setup failed: {error}"),
     })?;
     let mut nonce_bytes = [0_u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    SysRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .map_err(|error| CommandError {
+            message: format!("OS RNG unavailable: {error}"),
+        })?;
     let encrypted = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), cookie.as_bytes())
         .map_err(|error| CommandError {

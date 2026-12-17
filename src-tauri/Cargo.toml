@@ -27,7 +27,7 @@ tauri-plugin-localhost = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "form", "gzip", "brotli", "deflate", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-native-certs = "0.8"
 base64 = "0.23.1"
@@ -44,10 +44,10 @@ futures-util = "0.3.33"
 # Already in the tree via tauri; declared directly for `sleep` in the range-retry backoff
 # and the semaphore that serialises playback fills.
 tokio = { version = "1", features = ["sync", "time"] }
-rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-all"] }
+rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-all"] }
 # Demuxing only, and pinned to the version rodio already pulls so the binary carries one copy
 # of the Matroska/Ogg readers rather than two.
-symphonia = { version = "0.6.1", default-features = false, features = ["mkv", "ogg"] }
+symphonia = { version = "0.5", default-features = false, features = ["mkv", "ogg"] }
 # libopus, built from source via cmake. symphonia has no Opus decoder at all, and YouTube
 # serves Opus-in-WebM for the large majority of tracks at `high` — and as the *only* audio
 # offered for many of them, so preferring AAC is not an alternative.
