@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use souvlaki::{
-    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig,
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig, SeekDirection,
 };
 use std::sync::Mutex;
 use std::time::Duration;
@@ -9,6 +9,18 @@ use tauri::{AppHandle, Emitter, Listener, Manager, State};
 const MEDIA_CONTROL_EVENT: &str = "linux-media-control";
 /// Emitted by the main window on every volume or mute change; the mini player follows it too.
 const VOLUME_SYNC_EVENT: &str = "player-volume-sync";
+/// Fallback step when MPRIS/media keys send `Seek(direction)` without a magnitude.
+const DEFAULT_SEEK_STEP_SEC: f64 = 10.0;
+
+fn seek_offset_seconds(direction: SeekDirection, magnitude: Option<Duration>) -> f64 {
+    let seconds = magnitude
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(DEFAULT_SEEK_STEP_SEC);
+    match direction {
+        SeekDirection::Forward => seconds,
+        SeekDirection::Backward => -seconds,
+    }
+}
 
 #[derive(Deserialize)]
 struct VolumeSync {
@@ -96,12 +108,32 @@ impl LinuxMediaSession {
                     let _ = app_handle.emit(MEDIA_CONTROL_EVENT, "previous");
                 }
                 MediaControlEvent::SetPosition(souvlaki::MediaPosition(duration)) => {
-                    let position_sec = duration.as_secs_f64();
+                    let position_sec = duration.as_secs_f64().max(0.0);
                     let _ = app_handle.emit(
                         MEDIA_CONTROL_EVENT,
                         serde_json::json!({
                             "action": "seekTo",
                             "positionSec": position_sec
+                        }),
+                    );
+                }
+                MediaControlEvent::SeekBy(direction, duration) => {
+                    let offset_sec = seek_offset_seconds(direction, Some(duration));
+                    let _ = app_handle.emit(
+                        MEDIA_CONTROL_EVENT,
+                        serde_json::json!({
+                            "action": "seekBy",
+                            "offsetSec": offset_sec
+                        }),
+                    );
+                }
+                MediaControlEvent::Seek(direction) => {
+                    let offset_sec = seek_offset_seconds(direction, None);
+                    let _ = app_handle.emit(
+                        MEDIA_CONTROL_EVENT,
+                        serde_json::json!({
+                            "action": "seekBy",
+                            "offsetSec": offset_sec
                         }),
                     );
                 }
@@ -211,4 +243,29 @@ pub fn mirror_volume(app: &AppHandle) {
             handle.state::<LinuxMediaSession>().set_volume(volume);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_offset_handles_explicit_magnitude_and_fallback() {
+        assert_eq!(
+            seek_offset_seconds(SeekDirection::Forward, Some(Duration::from_secs(15))),
+            15.0
+        );
+        assert_eq!(
+            seek_offset_seconds(SeekDirection::Backward, Some(Duration::from_millis(2500))),
+            -2.5
+        );
+        assert_eq!(
+            seek_offset_seconds(SeekDirection::Forward, None),
+            DEFAULT_SEEK_STEP_SEC
+        );
+        assert_eq!(
+            seek_offset_seconds(SeekDirection::Backward, None),
+            -DEFAULT_SEEK_STEP_SEC
+        );
+    }
 }
