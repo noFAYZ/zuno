@@ -1740,13 +1740,128 @@ mod tests {
     // Serializes tests that mutate the global `TEMPO`.
     static TEST_TEMPO_GUARD: Mutex<()> = Mutex::new(());
 
+    struct TempoGuard<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl<'a> TempoGuard<'a> {
+        fn lock(tempo: f32) -> Self {
+            let lock = TEST_TEMPO_GUARD.lock().unwrap();
+            TEMPO.store(tempo.to_bits(), Ordering::Relaxed);
+            Self { _lock: lock }
+        }
+
+        fn set(&self, tempo: f32) {
+            TEMPO.store(tempo.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for TempoGuard<'_> {
+        fn drop(&mut self) {
+            TEMPO.store(1.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Seekable 48 kHz stereo sine source for testing pitch, stereo alignment, seek, and EOF.
+    struct StereoToneSource {
+        total_frames: usize,
+        frame: usize,
+        left_hz_before: f64,
+        left_hz_after: f64,
+        right_hz: f64,
+        split_frame: usize,
+    }
+
+    impl StereoToneSource {
+        fn new(total_frames: usize, left_hz: f64, right_hz: f64) -> Self {
+            Self {
+                total_frames,
+                frame: 0,
+                left_hz_before: left_hz,
+                left_hz_after: left_hz,
+                right_hz,
+                split_frame: total_frames,
+            }
+        }
+
+        fn with_split(mut self, split_frame: usize, left_hz_after: f64) -> Self {
+            self.split_frame = split_frame;
+            self.left_hz_after = left_hz_after;
+            self
+        }
+
+        fn collect_all(total_frames: usize, left_hz: f64, right_hz: f64) -> Vec<f32> {
+            Self::new(total_frames, left_hz, right_hz).collect()
+        }
+    }
+
+    impl Iterator for StereoToneSource {
+        type Item = rodio::Sample;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let frame_idx = self.frame / 2;
+            if frame_idx >= self.total_frames {
+                return None;
+            }
+            let ch = self.frame % 2;
+            self.frame += 1;
+            let t = frame_idx as f64 / 48_000.0;
+            let freq = if ch == 0 {
+                if frame_idx < self.split_frame {
+                    self.left_hz_before
+                } else {
+                    self.left_hz_after
+                }
+            } else {
+                self.right_hz
+            };
+            Some((2.0 * std::f64::consts::PI * freq * t).sin() as f32 * 0.5)
+        }
+    }
+
+    impl Source for StereoToneSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+        fn channels(&self) -> rodio::ChannelCount {
+            rodio::ChannelCount::new(2).unwrap()
+        }
+        fn sample_rate(&self) -> rodio::SampleRate {
+            rodio::SampleRate::new(48_000).unwrap()
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs_f64(self.total_frames as f64 / 48_000.0))
+        }
+        fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
+            let frame_idx = ((position.as_secs_f64() * 48_000.0).round() as usize).min(self.total_frames);
+            self.frame = frame_idx * 2;
+            Ok(())
+        }
+    }
+
+    /// Computes normalized DFT power at `freq_hz` on a mono slice at 48 kHz.
+    fn tone_power(samples: &[f32], freq_hz: f64) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        let omega = 2.0 * std::f64::consts::PI * freq_hz / 48_000.0;
+        for (i, &s) in samples.iter().enumerate() {
+            let phase = omega * i as f64;
+            re += s as f64 * phase.cos();
+            im -= s as f64 * phase.sin();
+        }
+        (re * re + im * im) / (samples.len() as f64 * samples.len() as f64)
+    }
+
     // One test, since `TEMPO` is process-wide and tests run in parallel.
     #[test]
     fn stretch_changes_length_not_pitch_and_steps_aside_at_one() {
-        let _guard = TEST_TEMPO_GUARD.lock().unwrap();
+        let guard = TempoGuard::lock(2.0);
         let stretched = |tempo: f32| {
             let clock = Clock::default();
-            TEMPO.store(tempo.to_bits(), Ordering::Relaxed);
+            guard.set(tempo);
             let stretch = Stretch::new(Box::new(Unspanned(48_000)), clock.clone(), 48_000.0);
             let rate = stretch.sample_rate().get();
             let produced = stretch.count();
@@ -1759,16 +1874,14 @@ mod tests {
         assert_eq!(clock, 48_000, "the clock counts song time, not output");
 
         let (produced, _, clock) = stretched(1.0);
-        TEMPO.store(1.0f32.to_bits(), Ordering::Relaxed);
         assert_eq!(produced, 48_000, "at 1x every sample passes straight through");
         assert_eq!(clock, 48_000);
     }
 
     #[test]
     fn stretch_clock_tracks_consumed_output_mid_playback() {
-        let _guard = TEST_TEMPO_GUARD.lock().unwrap();
+        let _guard = TempoGuard::lock(1.06);
         let clock = Clock::default();
-        TEMPO.store(1.06f32.to_bits(), Ordering::Relaxed);
 
         let total_frames = 48_000 * 2;
         let mut stretch = Stretch::new(
@@ -1799,7 +1912,216 @@ mod tests {
         // Drain to EOF and confirm clock lands at the exact song end.
         let _ = stretch.by_ref().count();
         assert_eq!(clock.load(Ordering::Relaxed), total_frames as u64);
-        TEMPO.store(1.0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn stretch_unity_passes_stereo_samples_through_unchanged() {
+        let _guard = TempoGuard::lock(1.0);
+        let total_frames = 48_000;
+        let expected = StereoToneSource::collect_all(total_frames, 440.0, 880.0);
+        let clock = Clock::default();
+        let stretch = Stretch::new(
+            Box::new(StereoToneSource::new(total_frames, 440.0, 880.0)),
+            clock.clone(),
+            96_000.0,
+        );
+        let actual: Vec<f32> = stretch.collect();
+        assert_eq!(actual, expected);
+        assert_eq!(clock.load(Ordering::Relaxed), (total_frames * 2) as u64);
+    }
+
+    #[test]
+    fn stretch_beatmatch_six_percent_preserves_tempo_ratio_and_pitch() {
+        let _guard = TempoGuard::lock(1.0);
+        let total_frames = 48_000 * 3;
+        for tempo in [0.94_f32, 1.06_f32] {
+            _guard.set(tempo);
+            let clock = Clock::default();
+            let stretch = Stretch::new(
+                Box::new(StereoToneSource::new(total_frames, 440.0, 880.0)),
+                clock.clone(),
+                96_000.0,
+            );
+            let out: Vec<f32> = stretch.collect();
+            assert_eq!(out.len() % 2, 0, "output must end on a complete stereo frame");
+
+            let out_frames = out.len() / 2;
+            let expected_frames = total_frames as f64 / tempo as f64;
+            let rel_err = (out_frames as f64 - expected_frames).abs() / expected_frames;
+            assert!(
+                rel_err < 0.01,
+                "tempo {tempo}: expected ~{expected_frames:.0} frames, got {out_frames}"
+            );
+            assert_eq!(clock.load(Ordering::Relaxed), (total_frames * 2) as u64);
+
+            // Check steady-state middle second: fundamental stays 440 Hz, not 440 * tempo.
+            let left_mid: Vec<f32> = out
+                .iter()
+                .step_by(2)
+                .skip(out_frames / 3)
+                .take(48_000)
+                .copied()
+                .collect();
+            let p_orig = tone_power(&left_mid, 440.0);
+            let p_shifted = tone_power(&left_mid, 440.0 * tempo as f64);
+            assert!(
+                p_orig > p_shifted * 10.0,
+                "tempo {tempo}: pitch should stay at 440 Hz (orig={p_orig:.5}, shifted={p_shifted:.5})"
+            );
+        }
+    }
+
+    #[test]
+    fn stretch_preserves_stereo_alignment_across_tempo_changes() {
+        let guard = TempoGuard::lock(1.0);
+        let total_frames = 48_000 * 4;
+        let clock = Clock::default();
+        let mut stretch = Stretch::new(
+            Box::new(StereoToneSource::new(total_frames, 440.0, 880.0)),
+            clock.clone(),
+            96_000.0,
+        );
+
+        let mut all_out = Vec::new();
+        for (idx, tempo) in [1.0_f32, 1.06, 0.94, 1.0].into_iter().enumerate() {
+            guard.set(tempo);
+            let take_samples = if idx < 3 { 48_000 * 2 } else { usize::MAX };
+            let mut seg = Vec::new();
+            for _ in 0..take_samples {
+                let Some(s) = stretch.next() else { break };
+                seg.push(s);
+            }
+            // Trim last incomplete pair only for slice inspection; `all_out` checks full pairing.
+            let left: Vec<f32> = seg.iter().step_by(2).skip(8_000).take(24_000).copied().collect();
+            let right: Vec<f32> = seg.iter().skip(1).step_by(2).skip(8_000).take(24_000).copied().collect();
+            assert!(
+                tone_power(&left, 440.0) > tone_power(&left, 880.0) * 10.0,
+                "segment {idx} (tempo {tempo}): left channel must stay 440 Hz"
+            );
+            assert!(
+                tone_power(&right, 880.0) > tone_power(&right, 440.0) * 10.0,
+                "segment {idx} (tempo {tempo}): right channel must stay 880 Hz"
+            );
+            all_out.extend(seg);
+        }
+
+        assert_eq!(all_out.len() % 2, 0, "dynamic tempo switches must stay frame-aligned");
+        assert_eq!(clock.load(Ordering::Relaxed), (total_frames * 2) as u64);
+    }
+
+    #[test]
+    fn stretch_seek_resets_clock_primes_preroll_and_handles_short_tail() {
+        let _guard = TempoGuard::lock(1.06);
+        let total_frames = 48_000 * 4;
+        let clock = Clock::default();
+        // First 2 s = 330 Hz on L, last 2 s = 660 Hz on L.
+        let mut stretch = Stretch::new(
+            Box::new(StereoToneSource::new(total_frames, 330.0, 880.0).with_split(48_000 * 2, 660.0)),
+            clock.clone(),
+            96_000.0,
+        );
+
+        // Play ~0.5 s in the 330 Hz region.
+        for _ in 0..48_000 {
+            assert!(stretch.next().is_some());
+        }
+        // Seek to song time 2.5 s (passed in stretched time: 2.5 / 1.06).
+        let target_song_sec = 2.5_f64;
+        stretch
+            .try_seek(Duration::from_secs_f64(target_song_sec / 1.06))
+            .expect("seek succeeds");
+        let after_seek_clock = clock.load(Ordering::Relaxed);
+        let expected_clock = (target_song_sec * 96_000.0).round() as u64;
+        assert!(
+            after_seek_clock.abs_diff(expected_clock) <= 4,
+            "clock must jump to target song time ({expected_clock}), got {after_seek_clock}"
+        );
+
+        // Immediate post-seek output (first 0.5 s) should already be 660 Hz, not stale 330 Hz or silence.
+        let post_seek: Vec<f32> = stretch.by_ref().take(48_000).collect();
+        let left_post: Vec<f32> = post_seek.iter().step_by(2).copied().collect();
+        let p_660 = tone_power(&left_post, 660.0);
+        let p_330 = tone_power(&left_post, 330.0);
+        assert!(
+            p_660 > 0.01 && p_660 > p_330 * 10.0,
+            "post-seek audio must start cleanly on 660 Hz (p660={p_660:.5}, p330={p_330:.5})"
+        );
+
+        // Near-EOF seek (50 ms left, shorter than output_seek_length) must also flush and end cleanly.
+        stretch
+            .try_seek(Duration::from_secs_f64(3.95 / 1.06))
+            .expect("near-EOF seek succeeds");
+        let tail: Vec<f32> = stretch.by_ref().collect();
+        assert!(!tail.is_empty());
+        assert_eq!(tail.len() % 2, 0);
+        assert!(stretch.next().is_none());
+        assert_eq!(clock.load(Ordering::Relaxed), (total_frames * 2) as u64);
+    }
+
+    #[test]
+    fn stretch_handles_eof_and_zero_length_cleanly() {
+        let _guard = TempoGuard::lock(0.94);
+
+        let empty_clock = Clock::default();
+        let mut empty = Stretch::new(
+            Box::new(StereoToneSource::new(0, 440.0, 880.0)),
+            empty_clock.clone(),
+            96_000.0,
+        );
+        assert!(empty.next().is_none());
+        assert!(empty.next().is_none());
+        assert_eq!(empty_clock.load(Ordering::Relaxed), 0);
+
+        // Shorter than `output_seek_length` (~2,400 frames = 50 ms at 48 kHz).
+        let short_frames = 2_400;
+        let short_clock = Clock::default();
+        let mut short = Stretch::new(
+            Box::new(StereoToneSource::new(short_frames, 440.0, 880.0)),
+            short_clock.clone(),
+            96_000.0,
+        );
+        let out: Vec<f32> = short.by_ref().collect();
+        assert_eq!(out.len() % 2, 0);
+        assert!(out.iter().any(|sample| sample.abs() > 0.05));
+        assert!(short.next().is_none());
+        assert_eq!(short_clock.load(Ordering::Relaxed), (short_frames * 2) as u64);
+    }
+
+    #[test]
+    #[ignore = "diagnostic latency/CPU benchmark; run manually with --release -- --ignored --nocapture"]
+    fn stretch_diagnostic_cost_and_latency() {
+        let guard = TempoGuard::lock(1.06);
+        let mut probe = AudioStretch::<f32>::new();
+        probe.preset_default(2, 48_000.0, false);
+        let input_latency = probe.input_latency();
+        let output_latency = probe.output_latency();
+        let total_latency_ms =
+            (input_latency + output_latency + STRETCH_CHUNK_FRAMES) as f64 / 48.0;
+        eprintln!(
+            "audio-stretch config @ 48 kHz stereo: chunk={STRETCH_CHUNK_FRAMES} frames, \
+             input_latency={input_latency} frames, output_latency={output_latency} frames, \
+             total_buffer_latency={total_latency_ms:.1} ms"
+        );
+
+        let total_frames = 48_000 * 10;
+        for tempo in [1.06_f32, 0.94_f32] {
+            guard.set(tempo);
+            let clock = Clock::default();
+            let stretch = Stretch::new(
+                Box::new(StereoToneSource::new(total_frames, 440.0, 880.0)),
+                clock,
+                96_000.0,
+            );
+            let started = Instant::now();
+            let samples = stretch.count();
+            let elapsed = started.elapsed();
+            let audio_sec = total_frames as f64 / 48_000.0;
+            let realtime_x = audio_sec / elapsed.as_secs_f64().max(1e-9);
+            eprintln!(
+                "tempo={tempo:.2}: {samples} samples in {:.2} ms ({realtime_x:.1}x realtime)",
+                elapsed.as_secs_f64() * 1_000.0
+            );
+        }
     }
 
     #[test]
