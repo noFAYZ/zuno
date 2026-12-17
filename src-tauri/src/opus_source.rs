@@ -1,8 +1,8 @@
 /*!
  * Opus playback: symphonia demuxes, libopus decodes.
  *
- * symphonia has no Opus decoder — not a missing feature flag, the codec is simply absent from
- * 0.5 — and YouTube serves Opus-in-WebM for the large majority of tracks at `high` quality, and
+ * symphonia has no built-in Opus decoder — not a missing feature flag, it is simply not
+ * included — and YouTube serves Opus-in-WebM for the large majority of tracks at `high` quality, and
  * as the *only* audio offered for many of them. So the container is read with symphonia, which
  * already handles Matroska and Ogg, and the packets inside go to libopus.
  *
@@ -14,13 +14,13 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use rodio::{ChannelCount, SampleRate, Source};
-use symphonia::core::codecs::CODEC_TYPE_OPUS;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Duration as SymphoniaDuration, Time, TimeBase};
 
 /// Opus always decodes at 48 kHz, whatever the source was encoded from. Fixed by RFC 6716.
 const OPUS_SAMPLE_RATE: u32 = 48_000;
@@ -98,7 +98,7 @@ fn container_mime_of(header: &[u8]) -> Option<&'static str> {
 /**
  * How long the track is, according to the container.
  *
- * `n_frames` is a count in whatever unit the container keeps time in — Matroska's default is
+ * `duration` is a count in whatever unit the container keeps time in — Matroska's default is
  * milliseconds, Ogg's is samples — so it only means anything through the track's own time base.
  * Dividing it by the sample rate instead came out 48× short against WebM, which read as a
  * three-second song: with crossfade on, `remaining` was inside the fade window from the first
@@ -108,27 +108,46 @@ fn container_mime_of(header: &[u8]) -> Option<&'static str> {
  * already reported for the track.
  */
 fn container_duration(
-    time_base: Option<symphonia::core::units::TimeBase>,
-    n_frames: Option<u64>,
+    time_base: Option<TimeBase>,
+    duration: Option<SymphoniaDuration>,
 ) -> Option<Duration> {
-    let (time_base, frames) = (time_base?, n_frames?);
-    if time_base.numer == 0 || time_base.denom == 0 {
-        return None;
+    let time = time_base?.calc_duration(duration?)?;
+    let secs = time.as_secs_f64();
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+}
+
+fn trim_to_samples(
+    time_base: Option<TimeBase>,
+    trim: SymphoniaDuration,
+    channels: usize,
+) -> usize {
+    if trim.get() == 0 {
+        return 0;
     }
-    let time = time_base.calc_time(frames);
-    Some(Duration::from_secs_f64(time.seconds as f64 + time.frac))
+    let Some(time) = time_base.and_then(|tb| tb.calc_duration(trim)) else {
+        return 0;
+    };
+    let frames = (time.as_secs_f64() * OPUS_SAMPLE_RATE as f64).round();
+    if frames.is_finite() && frames > 0.0 {
+        frames as usize * channels
+    } else {
+        0
+    }
 }
 
 pub(crate) struct OpusSource {
     format: Box<dyn FormatReader>,
     decoder: opus::Decoder,
     track_id: u32,
+    time_base: Option<TimeBase>,
     channels: ChannelCount,
     /// Decoded samples not yet handed to rodio, interleaved.
     pending: VecDeque<f32>,
     /// Reused across packets so decoding does not allocate per frame.
     scratch: Vec<f32>,
     total_duration: Option<Duration>,
+    /// Initial encoder pre-skip in samples, kept for seeks back to 0.
+    initial_skip_samples: usize,
     /// Samples the encoder asks to be thrown away — the codec's own warm-up, not audio.
     skip_samples: usize,
     exhausted: bool,
@@ -156,25 +175,45 @@ impl OpusSource {
             hint.with_extension("ogg");
         }
 
-        let probed = symphonia::default::get_probe()
-            .format(
+        let format = symphonia::default::get_probe()
+            .probe(
                 &hint,
                 stream,
-                &FormatOptions { enable_gapless: true, ..Default::default() },
-                &MetadataOptions::default(),
+                FormatOptions::default(),
+                MetadataOptions::default(),
             )
             .map_err(|error| format!("opus container probe failed: {error}"))?;
-        let format = probed.format;
 
-        let track = format
-            .tracks()
-            .iter()
-            .find(|track| track.codec_params.codec == CODEC_TYPE_OPUS)
-            .ok_or_else(|| "container holds no Opus track".to_string())?;
+        let (track_id, time_base, channel_count, total_duration, delay) = {
+            let track = format
+                .tracks()
+                .iter()
+                .find(|track| {
+                    track
+                        .codec_params
+                        .as_ref()
+                        .and_then(|params| params.audio())
+                        .is_some_and(|audio| audio.codec == CODEC_ID_OPUS)
+                })
+                .ok_or_else(|| "container holds no Opus track".to_string())?;
 
-        let params = &track.codec_params;
-        let track_id = track.id;
-        let channel_count = params.channels.map(|channels| channels.count()).unwrap_or(2).max(1);
+            let params = track
+                .codec_params
+                .as_ref()
+                .and_then(|params| params.audio())
+                .expect("matched audio codec above");
+            let channel_count = params
+                .channels
+                .as_ref()
+                .map(|channels| channels.count())
+                .unwrap_or(2)
+                .max(1);
+            let total_duration = container_duration(track.time_base, track.duration).or_else(|| {
+                let media_info = format.media_info();
+                container_duration(media_info.time_base, media_info.duration)
+            });
+            (track.id, track.time_base, channel_count, total_duration, track.delay)
+        };
         let channels = ChannelCount::new(channel_count as u16)
             .ok_or_else(|| "opus track declared zero channels".to_string())?;
 
@@ -191,23 +230,23 @@ impl OpusSource {
         let decoder = opus::Decoder::new(OPUS_SAMPLE_RATE, opus_channels)
             .map_err(|error| format!("opus decoder init failed: {error}"))?;
 
-        let total_duration = container_duration(params.time_base, params.n_frames);
-
         /*
          * Pre-skip. Every Opus stream begins with encoder warm-up that is not part of the
          * recording; OpusHead states how much, and playing it back is an audible tick at the
          * start of every single track.
          */
-        let skip_samples = params.delay.unwrap_or(0) as usize * channel_count;
+        let skip_samples = delay.unwrap_or(0) as usize * channel_count;
 
         Ok(Self {
             format,
             decoder,
             track_id,
+            time_base,
             channels,
             pending: VecDeque::with_capacity(MAX_FRAME_SAMPLES * channel_count),
             scratch: vec![0.0; MAX_FRAME_SAMPLES * channel_count],
             total_duration,
+            initial_skip_samples: skip_samples,
             skip_samples,
             exhausted: false,
         })
@@ -217,7 +256,11 @@ impl OpusSource {
     fn fill(&mut self) -> bool {
         while !self.exhausted {
             let packet = match self.format.next_packet() {
-                Ok(packet) => packet,
+                Ok(Some(packet)) => packet,
+                Ok(None) => {
+                    self.exhausted = true;
+                    return false;
+                }
                 Err(SymphoniaError::IoError(error))
                     if error.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
@@ -228,7 +271,7 @@ impl OpusSource {
                  * A stalled fetch, not a finished track. `BufferReader` times out a read that
                  * has waited too long for bytes that are still on their way — the fill behind it
                  * only gives up for real by marking the buffer failed, and *that* is what turns
-                 * into the `UnexpectedEof` above. Latching `exhausted` on a bare timeout is what
+                 * into `Ok(None)` or `UnexpectedEof` above. Latching `exhausted` on a bare timeout is what
                  * let a slow range end a track that was still downloading fine.
                  */
                 Err(SymphoniaError::IoError(error))
@@ -243,7 +286,7 @@ impl OpusSource {
                 }
             };
             // A WebM file interleaves streams; packets for the video track are not ours.
-            if packet.track_id() != self.track_id {
+            if packet.track_id != self.track_id {
                 continue;
             }
 
@@ -260,12 +303,22 @@ impl OpusSource {
                 }
             };
 
-            let sample_count = frames * self.channels.get() as usize;
+            let channels = self.channels.get() as usize;
+            let sample_count = frames * channels;
             let mut decoded = &self.scratch[..sample_count.min(self.scratch.len())];
             if self.skip_samples > 0 {
                 let skipped = self.skip_samples.min(decoded.len());
                 self.skip_samples -= skipped;
                 decoded = &decoded[skipped..];
+            } else if packet.trim_start.get() > 0 {
+                let trimmed = trim_to_samples(self.time_base, packet.trim_start, channels)
+                    .min(decoded.len());
+                decoded = &decoded[trimmed..];
+            }
+            if packet.trim_end.get() > 0 {
+                let trim_end = trim_to_samples(self.time_base, packet.trim_end, channels);
+                let keep = decoded.len().saturating_sub(trim_end);
+                decoded = &decoded[..keep];
             }
             if decoded.is_empty() {
                 continue;
@@ -316,11 +369,14 @@ impl Source for OpusSource {
     }
 
     fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
+        let time = Time::try_from_secs_f64(position.as_secs_f64()).ok_or(
+            rodio::source::SeekError::NotSupported { underlying_source: "OpusSource" },
+        )?;
         self.format
             .seek(
                 SeekMode::Coarse,
                 SeekTo::Time {
-                    time: Time::from(position.as_secs_f64()),
+                    time,
                     track_id: Some(self.track_id),
                 },
             )
@@ -336,6 +392,11 @@ impl Source for OpusSource {
          */
         self.pending.clear();
         self.exhausted = false;
+        self.skip_samples = if position.is_zero() {
+            self.initial_skip_samples
+        } else {
+            0
+        };
         let _ = self.decoder.reset_state();
         Ok(())
     }
@@ -343,8 +404,10 @@ impl Source for OpusSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{container_duration, container_mime_of, is_opus, sniff_container_mime};
-    use symphonia::core::units::TimeBase;
+    use super::{
+        container_duration, container_mime_of, is_opus, sniff_container_mime, trim_to_samples,
+    };
+    use symphonia::core::units::{Duration as SymphoniaDuration, TimeBase};
 
     /// Byte literals spelled as numbers: the headers here are magic numbers, and writing them
     /// as escaped strings makes them harder to check against a hex dump, not easier.
@@ -419,8 +482,11 @@ mod tests {
     #[test]
     fn duration_is_read_through_the_containers_time_base() {
         // Matroska's default timecode scale: milliseconds.
-        let mkv = container_duration(TimeBase::new(1, 1_000).into(), Some(204_061))
-            .expect("mkv duration");
+        let mkv = container_duration(
+            TimeBase::try_new(1, 1_000),
+            Some(SymphoniaDuration::new(204_061)),
+        )
+        .expect("mkv duration");
         assert!(
             (mkv.as_secs_f64() - 204.061).abs() < 0.01,
             "3:24 of Matroska, not the 4.25 s that dividing by 48000 produced: {mkv:?}",
@@ -428,8 +494,11 @@ mod tests {
 
         // Ogg keeps time in samples, where dividing by the rate happens to be right — the point
         // is that one formula covers both because it asks the container.
-        let ogg = container_duration(TimeBase::new(1, 48_000).into(), Some(9_794_928))
-            .expect("ogg duration");
+        let ogg = container_duration(
+            TimeBase::try_new(1, 48_000),
+            Some(SymphoniaDuration::new(9_794_928)),
+        )
+        .expect("ogg duration");
         assert!(
             (ogg.as_secs_f64() - 204.06).abs() < 0.01,
             "the same track in Ogg is the same length: {ogg:?}",
@@ -437,11 +506,22 @@ mod tests {
 
         // Unknown stays unknown rather than becoming zero, so the caller can fall back to the
         // duration the provider reported instead of trusting a made-up one.
-        assert!(container_duration(None, Some(204_061)).is_none());
-        assert!(container_duration(TimeBase::new(1, 1_000).into(), None).is_none());
+        assert!(container_duration(None, Some(SymphoniaDuration::new(204_061))).is_none());
+        assert!(container_duration(TimeBase::try_new(1, 1_000), None).is_none());
         assert!(
-            container_duration(Some(TimeBase { numer: 0, denom: 0 }), Some(204_061)).is_none(),
-            "a degenerate time base is unknown, not a panic — calc_time asserts on it",
+            TimeBase::try_new(0, 0).is_none(),
+            "a zero time base is rejected instead of panicking later",
         );
+    }
+
+    #[test]
+    fn gapless_trim_converts_time_base_units_to_interleaved_opus_samples() {
+        let ogg_tb = TimeBase::try_new(1, 48_000);
+        assert_eq!(trim_to_samples(ogg_tb, SymphoniaDuration::ZERO, 2), 0);
+        assert_eq!(trim_to_samples(ogg_tb, SymphoniaDuration::new(312), 2), 624);
+
+        let mkv_tb = TimeBase::try_new(1, 1_000);
+        assert_eq!(trim_to_samples(mkv_tb, SymphoniaDuration::new(10), 2), 960);
+        assert_eq!(trim_to_samples(None, SymphoniaDuration::new(312), 2), 0);
     }
 }

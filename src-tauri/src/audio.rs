@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audio_stretch::AudioStretch;
-use rodio::cpal::StreamError;
+use rodio::cpal::{Error as StreamError, ErrorKind};
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
 use rodio::{DeviceTrait, Player, Source};
 use serde::Serialize;
@@ -128,6 +128,14 @@ type Clock = Arc<AtomicU64>;
 
 /// Input frames processed per block when time-stretching (~21.3 ms at 48 kHz).
 const STRETCH_CHUNK_FRAMES: usize = 1_024;
+
+fn sanitize_tempo(tempo: f32) -> f32 {
+    if !tempo.is_finite() || tempo <= 0.0 {
+        1.0
+    } else {
+        tempo.clamp(0.25, 8.0)
+    }
+}
 
 /// Wrapper around `AudioStretch<f32>` that is `Send` when `set_freq_map` is never used.
 struct SendStretcher(AudioStretch<f32>);
@@ -450,7 +458,7 @@ impl Iterator for Stretch {
     fn next(&mut self) -> Option<Self::Item> {
         // Only between frames: swapping mid-frame would hand left samples to the right channel.
         if self.frame_position == 0 {
-            let tempo = f32::from_bits(TEMPO.load(Ordering::Relaxed));
+            let tempo = sanitize_tempo(f32::from_bits(TEMPO.load(Ordering::Relaxed)));
             if tempo != self.tempo {
                 self.retarget(tempo);
             }
@@ -495,6 +503,19 @@ impl Iterator for Stretch {
         self.frame_position = (self.frame_position + 1) % self.channels.get() as usize;
         Some(sample)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self.stage {
+            Stage::Direct => self.inner.size_hint(),
+            Stage::Stretched => {
+                let buffered = self
+                    .engine
+                    .as_ref()
+                    .map_or(0, |engine| engine.out_interleaved.len().saturating_sub(engine.out_pos));
+                (buffered, None)
+            }
+        }
+    }
 }
 
 impl Source for Stretch {
@@ -515,6 +536,10 @@ impl Source for Stretch {
     }
     /// `position` is in stretched time, the way rodio's own speed adapter passes it on.
     fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
+        let tempo = sanitize_tempo(f32::from_bits(TEMPO.load(Ordering::Relaxed)));
+        if tempo != self.tempo {
+            self.retarget(tempo);
+        }
         let song_pos = if self.tempo == 1.0 {
             position
         } else {
@@ -531,9 +556,11 @@ impl Source for Stretch {
         if let Some(engine) = self.engine.as_deref_mut() {
             engine.reset();
         }
-        if self.tempo == 1.0 {
-            self.stage = Stage::Direct;
-        }
+        self.stage = if self.tempo == 1.0 {
+            Stage::Direct
+        } else {
+            Stage::Stretched
+        };
         Ok(())
     }
 }
@@ -1122,7 +1149,7 @@ fn stream_failure_reporter(
     move |error| {
         // cpal recovers underruns itself. Anything else leaves the stream dead, and on ALSA it
         // reports that POLLERR in a tight loop until the stream is dropped (#154).
-        if matches!(error, StreamError::BufferUnderrun) || reported {
+        if error.kind() == ErrorKind::Xrun || reported {
             return;
         }
         reported = true;
@@ -1655,13 +1682,11 @@ mod tests {
     fn stream_failure_is_reported_once_and_underruns_never() {
         let (tx, rx) = mpsc::channel();
         let mut report = stream_failure_reporter(tx, 7);
-        let pollerr = || StreamError::BackendSpecific {
-            err: rodio::cpal::BackendSpecificError {
-                description: "`alsa::poll()` returned POLLERR".to_string(),
-            },
+        let pollerr = || {
+            StreamError::with_message(ErrorKind::BackendError, "`alsa::poll()` returned POLLERR")
         };
 
-        report(StreamError::BufferUnderrun);
+        report(StreamError::from(ErrorKind::Xrun));
         assert!(rx.try_recv().is_err(), "an underrun is recovered by cpal, not by reopening");
 
         for _ in 0..1000 {

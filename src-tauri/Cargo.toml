@@ -44,10 +44,9 @@ futures-util = "0.3.33"
 # Already in the tree via tauri; declared directly for `sleep` in the range-retry backoff
 # and the semaphore that serialises playback fills.
 tokio = { version = "1", features = ["sync", "time"] }
-rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-all"] }
-# Demuxing only, and pinned to the version rodio already pulls so the binary carries one copy
-# of the Matroska/Ogg readers rather than two.
-symphonia = { version = "0.5", default-features = false, features = ["mkv", "ogg"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-all"] }
+# Demuxing only; rodio 0.23 still depends on symphonia 0.5 internally.
+symphonia = { version = "0.6.1", default-features = false, features = ["mkv", "ogg"] }
 # libopus, built from source via cmake. symphonia has no Opus decoder at all, and YouTube
 # serves Opus-in-WebM for the large majority of tracks at `high` — and as the *only* audio
 # offered for many of them, so preferring AAC is not an alternative.
