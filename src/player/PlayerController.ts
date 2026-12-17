@@ -106,9 +106,27 @@ export interface PlayerSession {
 }
 
 type Listener = () => void;
+/** Emitted when a seek target is requested or staged on the engine (not decoder-confirmed). */
+export interface SeekRequestEvent {
+  trackId: string;
+  targetSec: number;
+}
+type SeekListener = (event: SeekRequestEvent) => void;
+const SEEK_EOF_MARGIN_SEC = 1;
 const DISCORD_ASSET_URL_LIMIT = 256;
 /** How long the sleep timer spends fading out before it pauses. */
 const SLEEP_FADE_MS = 20_000;
+
+/**
+ * Clamps a seek target to valid bounds, stopping 1 second short of EOF on normal tracks so
+ * scrubbing to the end does not immediately terminate playback.
+ */
+export function clampSeekTarget(time: number, duration: number): number {
+  if (!Number.isFinite(time)) return 0;
+  if (!Number.isFinite(duration) || duration <= 0) return Math.max(0, time);
+  const maxSeek = duration > SEEK_EOF_MARGIN_SEC ? duration - SEEK_EOF_MARGIN_SEC : duration;
+  return Math.min(maxSeek, Math.max(0, time));
+}
 
 /** A session saved before shuffle split out stored it as the order mode. */
 function wasLegacyShuffleMode(mode: unknown): boolean {
@@ -177,6 +195,7 @@ export class PlayerController {
   private readonly audioEngine = new AudioEngine();
   private readonly queue = new Queue();
   private readonly listeners = new Set<Listener>();
+  private readonly seekListeners = new Set<SeekListener>();
   private readonly recommendationHistory = new Map<string, string[]>();
   private loadedTrackId: string | null = null;
   private isTabActive = false;
@@ -245,6 +264,11 @@ export class PlayerController {
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  onSeek(listener: SeekListener): () => void {
+    this.seekListeners.add(listener);
+    return () => this.seekListeners.delete(listener);
   }
 
   getState(): PlayerState {
@@ -1333,7 +1357,7 @@ export class PlayerController {
         if (isStale()) return;
         if (swapped) {
           this.loadedTrackId = track.id;
-          this.pendingSeekTime = null;
+          this.applyPendingSeek(track.id);
           // The deck already holds these bytes, so the slot is stale rather than useful.
           this.claimWarmedStream(track.id);
           logInternalInfo("PlayerController.ensureTrackLoaded preloaded deck", {
@@ -1379,10 +1403,7 @@ export class PlayerController {
         );
         if (isStale()) return;
         this.loadedTrackId = track.id;
-        if (this.pendingSeekTime !== null) {
-          this.audioEngine.seekTo(this.pendingSeekTime);
-          this.pendingSeekTime = null;
-        }
+        this.applyPendingSeek(track.id);
         logInternalInfo("PlayerController.ensureTrackLoaded local success", {
           trackId: track.id,
           durationMs: Math.round(performance.now() - startedAt),
@@ -1504,10 +1525,7 @@ export class PlayerController {
 
       if (isStale()) return;
       this.loadedTrackId = track.id;
-      if (this.pendingSeekTime !== null) {
-        this.audioEngine.seekTo(this.pendingSeekTime);
-        this.pendingSeekTime = null;
-      }
+      this.applyPendingSeek(track.id);
       logInternalInfo("PlayerController.ensureTrackLoaded success", {
         trackId: track.id,
         durationMs: Math.round(performance.now() - startedAt),
@@ -1869,19 +1887,38 @@ export class PlayerController {
     }, this.state.status);
   }
 
-  async seekTo(time: number): Promise<void> {
-    const seekTime = Math.max(0, time);
-    logInternalInfo("PlayerController.seekTo", { time: seekTime, loadedTrackId: this.loadedTrackId, currentTrackId: this.state.currentTrack?.id });
+  private emitSeek(trackId: string, targetSec: number): void {
+    const event: SeekRequestEvent = { trackId, targetSec };
+    for (const listener of this.seekListeners) {
+      listener(event);
+    }
+  }
 
+  private applyPendingSeek(trackId: string): void {
+    if (this.pendingSeekTime === null) return;
+    const duration = this.audioEngine.getDuration() || this.state.currentTrack?.durationSec || 0;
+    const targetSec = clampSeekTarget(this.pendingSeekTime, duration);
+    this.pendingSeekTime = null;
+    this.audioEngine.seekTo(targetSec);
+    this.emitSeek(trackId, targetSec);
+  }
+
+  async seekTo(time: number): Promise<void> {
+    if (!Number.isFinite(time)) return;
     const currentTrack = this.state.currentTrack;
     if (!currentTrack) {
       logInternalWarn("PlayerController.seekTo no current track");
       return;
     }
 
+    const duration = this.getDuration();
+    const seekTime = clampSeekTarget(time, duration);
+    logInternalInfo("PlayerController.seekTo", { time: seekTime, loadedTrackId: this.loadedTrackId, currentTrackId: currentTrack.id });
+
     if (this.loadedTrackId !== currentTrack.id) {
       logInternalInfo("PlayerController.seekTo track not loaded, loading...", { trackId: currentTrack.id });
       this.pendingSeekTime = seekTime;
+      this.emitSeek(currentTrack.id, seekTime);
       try {
         await this.ensureTrackLoaded(currentTrack);
       } catch (error) {
@@ -1893,6 +1930,7 @@ export class PlayerController {
 
     logInternalInfo("PlayerController.seekTo track already loaded, seeking...");
     this.audioEngine.seekTo(seekTime);
+    this.emitSeek(currentTrack.id, seekTime);
     this.emit();
   }
 
@@ -2050,9 +2088,15 @@ export class PlayerController {
     this.audioEngine.setOnEnded(null);
     this.audioEngine.dispose();
     this.listeners.clear();
+    this.seekListeners.clear();
   }
 
   getCurrentTime(): number {
+    const currentTrack = this.state.currentTrack;
+    if (!currentTrack) return 0;
+    if (this.loadedTrackId !== currentTrack.id) {
+      return this.pendingSeekTime ?? 0;
+    }
     return this.audioEngine.getCurrentTime();
   }
 
@@ -2061,7 +2105,15 @@ export class PlayerController {
   }
 
   getDuration(): number {
-    return this.audioEngine.getDuration();
+    const currentTrack = this.state.currentTrack;
+    if (!currentTrack) return 0;
+    if (this.loadedTrackId !== currentTrack.id) {
+      return currentTrack.durationSec ?? 0;
+    }
+    const engineDuration = this.audioEngine.getDuration();
+    return (Number.isFinite(engineDuration) && engineDuration > 0 ? engineDuration : 0)
+      || currentTrack.durationSec
+      || 0;
   }
 
   getVolume(): number {

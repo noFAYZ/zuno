@@ -99,7 +99,11 @@ export function useMediaSession(
   );
   // A downloaded song's saved cover, so the OS media controls keep their artwork offline.
   const offlineArtworkUrl = useOfflineArtworkUrl(state.currentTrack?.artworkUrl);
-  const sendNativeMediaUpdate = useCallback((context: string, forceMetadata = false) => {
+  const sendNativeMediaUpdate = useCallback((
+    context: string,
+    forceMetadata = false,
+    positionOverride?: number,
+  ) => {
     if (!nativeMediaCommand) return;
 
     const track = state.currentTrack;
@@ -111,7 +115,10 @@ export function useMediaSession(
         artworkUrl: offlineArtworkUrl ?? track?.artworkUrl ?? null,
         status: state.status,
         durationSec: duration || null,
-        positionSec: getClampedPosition(duration, controller.getCurrentTime()),
+        positionSec: getClampedPosition(
+          duration,
+          positionOverride ?? controller.getCurrentTime(),
+        ),
         forceMetadata,
       },
     }).catch((error) => {
@@ -120,6 +127,15 @@ export function useMediaSession(
       });
     });
   }, [controller, nativeMediaCommand, offlineArtworkUrl, state.currentTrack, state.status]);
+
+  useEffect(() => {
+    if (!nativeMediaCommand) return;
+
+    return controller.onSeek(({ trackId, targetSec }) => {
+      if (!state.currentTrack || trackId !== state.currentTrack.id) return;
+      sendNativeMediaUpdate("seek", false, targetSec);
+    });
+  }, [controller, nativeMediaCommand, sendNativeMediaUpdate, state.currentTrack]);
 
   useEffect(() => {
     if (!nativeMediaControlEvent) return;
