@@ -1,30 +1,19 @@
-import { useEffect, useRef, useState } from "react";
-import { shallowEqual, usePlayerSelector } from "../../../player/playerStore";
-import { playerController } from "../../../player/playerStore";
-import { playerUIStore, usePlayerUIState } from "../../stores/playerUIStore";
-import { formatMinutesSeconds } from "@/lib/utils";
-
-/*
- * Deliberately NOT beUI's RangeSlider: that component snaps to discrete steps, while
- * seeking is continuous and commits asynchronously on release (see handleSeekEnd's
- * pending-seek reconciliation). The native input keeps that behaviour; only the skin changed.
- */
-const SEEK_SLIDER = [
-  "h-1 w-full cursor-pointer appearance-none rounded-full bg-transparent",
-  "disabled:cursor-default disabled:opacity-50",
-  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
-  // Track: filled to --slider-progress, muted beyond it.
-  "[&::-webkit-slider-runnable-track]:h-1 [&::-webkit-slider-runnable-track]:rounded-full",
-  "[&::-webkit-slider-runnable-track]:bg-[linear-gradient(to_right,var(--color-primary)_var(--slider-progress),var(--color-muted)_var(--slider-progress))]",
-  "[&::-moz-range-track]:h-1 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-muted",
-  "[&::-moz-range-progress]:h-1 [&::-moz-range-progress]:rounded-full [&::-moz-range-progress]:bg-primary",
-  // Thumb: hidden until hover/drag, matching the old bar's minimal resting state.
-  "[&::-webkit-slider-thumb]:size-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full",
-  "[&::-webkit-slider-thumb]:-mt-1 [&::-webkit-slider-thumb]:bg-foreground [&::-webkit-slider-thumb]:opacity-0",
-  "[&::-webkit-slider-thumb]:transition-opacity hover:[&::-webkit-slider-thumb]:opacity-100",
-  "focus-visible:[&::-webkit-slider-thumb]:opacity-100",
-  "[&::-moz-range-thumb]:size-3 [&::-moz-range-thumb]: [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-foreground",
-].join(" ");
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useHoverCapable } from "@/lib/hooks/use-hover-capable";
+import { cn, formatMinutesSeconds } from "@/lib/utils";
+import {
+  clampSeekTarget,
+  playerController,
+  shallowEqual,
+  usePlayerSelector,
+} from "../../../player/playerStore";
+import { useReduceMotion } from "../../settings/renderEffects";
+import {
+  pointerXToSeekTime,
+  shouldHoldPendingSeek,
+  timeToProgressPercent,
+  type PendingSeek,
+} from "./seekBarMath";
 
 /**
  * Smallest time delta worth a re-render. The readout is whole seconds and the bar advances
@@ -36,6 +25,44 @@ const PLAYING_POLL_MS = (TIME_COMMIT_THRESHOLD_S * 1000) / 2;
 /** Poll period when playback is not advancing. */
 const IDLE_POLL_MS = 250;
 
+const KEYBOARD_STEP_SEC = 5;
+const KEYBOARD_PAGE_STEP_SEC = 15;
+const KEYBOARD_SEEK_KEYS = new Set([
+  "ArrowLeft",
+  "ArrowDown",
+  "ArrowRight",
+  "ArrowUp",
+  "PageDown",
+  "PageUp",
+  "Home",
+  "End",
+]);
+
+interface DragSession {
+  pointerId: number;
+  trackId: string;
+  target: number;
+}
+
+function trySetPointerCapture(element: HTMLElement, pointerId: number): void {
+  try {
+    element.setPointerCapture(pointerId);
+  } catch {
+    // Synthetic pointer events or detached elements can throw NotFoundError/InvalidStateError.
+  }
+}
+
+function tryReleasePointerCapture(element: HTMLElement | null, pointerId: number): void {
+  if (!element) return;
+  try {
+    if (element.hasPointerCapture?.(pointerId)) {
+      element.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // Capture may already have been released by the platform.
+  }
+}
+
 const formatTime = formatMinutesSeconds;
 
 export function SeekBar() {
@@ -43,197 +70,343 @@ export function SeekBar() {
     (player) => ({ currentTrack: player.currentTrack, status: player.status }),
     shallowEqual,
   );
-  const uiState = usePlayerUIState();
+  const trackId = state.currentTrack?.id ?? null;
+  const reduceMotion = useReduceMotion();
+  const hoverCapable = useHoverCapable();
+
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const seekTargetRef = useRef(0);
-  const seekAnimationRef = useRef<number | null>(null);
-  const seekAnimationDoneRef = useRef<(() => void) | null>(null);
-  const seekAnimationPromiseRef = useRef<Promise<void> | null>(null);
-  const pendingSeekRef = useRef<{ target: number; startedAt: number } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const dragSessionRef = useRef<DragSession | null>(null);
+  const keyboardSeekRef = useRef<{ trackId: string; target: number } | null>(null);
+  const pendingSeekRef = useRef<PendingSeek | null>(null);
   const displayedTimeRef = useRef(0);
   const durationRef = useRef(0);
-  const pointerStartRef = useRef({ x: 0, y: 0 });
-  const isPointerDownRef = useRef(false);
-  const isDraggingRef = useRef(false);
+  const trackIdRef = useRef<string | null>(trackId);
+  trackIdRef.current = trackId;
 
-  const setDisplayedTime = (time: number) => {
-    displayedTimeRef.current = time;
-    setCurrentTime(time);
-  };
+  const setDisplayedTime = useCallback((time: number) => {
+    const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+    displayedTimeRef.current = safeTime;
+    setCurrentTime(safeTime);
+  }, []);
 
-  const cancelSeekAnimation = () => {
-    if (seekAnimationRef.current !== null) {
-      cancelAnimationFrame(seekAnimationRef.current);
-      seekAnimationRef.current = null;
-    }
-    seekAnimationDoneRef.current?.();
-    seekAnimationDoneRef.current = null;
-    seekAnimationPromiseRef.current = null;
-  };
+  const setMeasuredDuration = useCallback((nextDuration: number) => {
+    const safeDuration = Number.isFinite(nextDuration) && nextDuration > 0 ? nextDuration : 0;
+    if (safeDuration === durationRef.current) return;
+    durationRef.current = safeDuration;
+    setDuration(safeDuration);
+  }, []);
 
-  const animateTo = (target: number) => {
-    cancelSeekAnimation();
-
-    const start = displayedTimeRef.current;
-    const startedAt = performance.now();
-    const done = new Promise<void>((resolve) => {
-      seekAnimationDoneRef.current = resolve;
-    });
-    seekAnimationPromiseRef.current = done;
-    const animate = (now: number) => {
-      const progress = Math.min(1, (now - startedAt) / 120);
-      const eased = 1 - Math.pow(1 - progress, 3);
-      setDisplayedTime(start + (target - start) * eased);
-
-      if (progress < 1) {
-        seekAnimationRef.current = requestAnimationFrame(animate);
-      } else {
-        seekAnimationRef.current = null;
-        seekAnimationDoneRef.current?.();
-        seekAnimationDoneRef.current = null;
-        seekAnimationPromiseRef.current = null;
-      }
+  const commitSeek = useCallback((targetTrackId: string, target: number) => {
+    const clamped = clampSeekTarget(target, durationRef.current);
+    pendingSeekRef.current = {
+      trackId: targetTrackId,
+      target: clamped,
+      startedAt: performance.now(),
+      inFlight: true,
     };
+    setDisplayedTime(clamped);
+    void playerController.seekTo(clamped).finally(() => {
+      const pending = pendingSeekRef.current;
+      if (pending && pending.trackId === targetTrackId && pending.target === clamped) {
+        pending.inFlight = false;
+        pending.startedAt = performance.now();
+      }
+    });
+  }, [setDisplayedTime]);
 
-    seekAnimationRef.current = requestAnimationFrame(animate);
-    return done;
-  };
+  const finishDrag = useCallback((
+    element: HTMLElement | null,
+    pointerId: number,
+    commit: boolean,
+  ) => {
+    const session = dragSessionRef.current;
+    if (!session || session.pointerId !== pointerId) return;
 
-  useEffect(() => () => cancelSeekAnimation(), []);
+    // Clear session first so a follow-up `lostpointercapture` after `pointerup` is a no-op.
+    dragSessionRef.current = null;
+    setIsDragging(false);
+    tryReleasePointerCapture(element, pointerId);
 
-  // Poll the engine, committing to state only when the value moved enough to be visible.
+    if (!commit || session.trackId !== trackIdRef.current) {
+      setDisplayedTime(playerController.getCurrentTime());
+      return;
+    }
+
+    commitSeek(session.trackId, session.target);
+  }, [commitSeek, setDisplayedTime]);
+
+  const abortActiveDrag = useCallback(() => {
+    const session = dragSessionRef.current;
+    if (!session) return;
+    finishDrag(inputRef.current, session.pointerId, false);
+  }, [finishDrag]);
+
+  const flushKeyboardSeek = useCallback((commit: boolean) => {
+    const active = keyboardSeekRef.current;
+    if (!active) return;
+    keyboardSeekRef.current = null;
+    if (commit && active.trackId === trackIdRef.current) {
+      commitSeek(active.trackId, active.target);
+      return;
+    }
+    setDisplayedTime(playerController.getCurrentTime());
+  }, [commitSeek, setDisplayedTime]);
+
+  const hasFiniteDuration = Number.isFinite(duration) && duration > 0;
+  const isDisabled = !state.currentTrack || state.status === "loading" || !hasFiniteDuration;
+
+  // Reset displayed time, duration, and any in-flight drag before paint on track changes.
+  useLayoutEffect(() => {
+    const activeDrag = dragSessionRef.current;
+    if (activeDrag) {
+      dragSessionRef.current = null;
+      setIsDragging(false);
+      tryReleasePointerCapture(inputRef.current, activeDrag.pointerId);
+    }
+    keyboardSeekRef.current = null;
+    pendingSeekRef.current = null;
+    setMeasuredDuration(playerController.getDuration());
+    setDisplayedTime(playerController.getCurrentTime());
+  }, [setDisplayedTime, setMeasuredDuration, trackId]);
+
+  useEffect(() => {
+    if (isDisabled) {
+      abortActiveDrag();
+      keyboardSeekRef.current = null;
+    }
+  }, [abortActiveDrag, isDisabled]);
+
+  // Cancel any stuck gesture if the window blurs or hides mid-scrub, and on unmount.
+  useEffect(() => {
+    const abortAll = () => {
+      abortActiveDrag();
+      flushKeyboardSeek(false);
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) abortAll();
+    };
+    window.addEventListener("blur", abortAll);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", abortAll);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      abortAll();
+    };
+  }, [abortActiveDrag, flushKeyboardSeek]);
+
+  // Sync immediately when an external source (OS media controls, MiniPlayer, Lyrics) seeks.
+  useEffect(() => {
+    return playerController.onSeek(({ trackId: soughtTrackId, targetSec }) => {
+      if (soughtTrackId !== trackIdRef.current) return;
+      if (dragSessionRef.current || keyboardSeekRef.current) return;
+      pendingSeekRef.current = {
+        trackId: soughtTrackId,
+        target: targetSec,
+        startedAt: performance.now(),
+        inFlight: false,
+      };
+      setDisplayedTime(targetSec);
+    });
+  }, [setDisplayedTime]);
+
+  // Poll the engine during playback/idle, committing only when the value moved enough to matter.
   useEffect(() => {
     const tick = () => {
-      if (!uiState.isSeeking) {
-        const engineTime = playerController.getCurrentTime();
-        const pendingSeek = pendingSeekRef.current;
-        if (
-          pendingSeek
-          && performance.now() - pendingSeek.startedAt < 750
-          && Math.abs(engineTime - pendingSeek.target) > 0.75
-        ) {
-          setDisplayedTime(pendingSeek.target);
-        } else {
-          pendingSeekRef.current = null;
-          if (Math.abs(engineTime - displayedTimeRef.current) >= TIME_COMMIT_THRESHOLD_S) {
-            setDisplayedTime(engineTime);
-          }
-        }
+      if (dragSessionRef.current || keyboardSeekRef.current) return;
 
-        // Duration changes once per track, not once per frame.
-        const engineDuration = playerController.getDuration();
-        if (engineDuration !== durationRef.current) {
-          durationRef.current = engineDuration;
-          setDuration(engineDuration);
+      const engineTime = playerController.getCurrentTime();
+      const pending = pendingSeekRef.current;
+      if (shouldHoldPendingSeek(pending, trackIdRef.current, engineTime, performance.now())) {
+        if (pending && displayedTimeRef.current !== pending.target) {
+          setDisplayedTime(pending.target);
+        }
+      } else {
+        pendingSeekRef.current = null;
+        if (Math.abs(engineTime - displayedTimeRef.current) >= TIME_COMMIT_THRESHOLD_S) {
+          setDisplayedTime(engineTime);
         }
       }
+
+      setMeasuredDuration(playerController.getDuration());
     };
 
-    // Twice per commit threshold, so timer jitter cannot skip a commit; per-frame polling only
-    // woke the CPU. Seeks and drags bypass this and stay frame-accurate.
     tick();
-    const intervalId = window.setInterval(tick, state.status === "playing" ? PLAYING_POLL_MS : IDLE_POLL_MS);
+    const intervalId = window.setInterval(
+      tick,
+      state.status === "playing" ? PLAYING_POLL_MS : IDLE_POLL_MS,
+    );
     return () => window.clearInterval(intervalId);
-  }, [uiState.isSeeking, state.status]);
+  }, [setDisplayedTime, setMeasuredDuration, state.status, trackId]);
 
   const handleSeekStart = (event: React.PointerEvent<HTMLInputElement>) => {
-    event.currentTarget.setPointerCapture(event.pointerId);
-    pointerStartRef.current = { x: event.clientX, y: event.clientY };
-    isPointerDownRef.current = true;
-    isDraggingRef.current = false;
-    seekTargetRef.current = displayedTimeRef.current;
-    playerUIStore.setSeeking(true);
-  };
+    event.stopPropagation();
+    if (isDisabled || !trackId) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
 
-  const handleSeekMove = (event: React.PointerEvent<HTMLInputElement>) => {
-    if (!isPointerDownRef.current || isDraggingRef.current) return;
+    // Prevent the browser's built-in range drag from racing pointer capture and `onChange`.
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    keyboardSeekRef.current = null;
 
-    const distance = Math.hypot(
-      event.clientX - pointerStartRef.current.x,
-      event.clientY - pointerStartRef.current.y,
-    );
-    if (distance < 3) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const target = pointerXToSeekTime(event.clientX, rect.left, rect.width, durationRef.current);
 
-    isDraggingRef.current = true;
-    cancelSeekAnimation();
-    const target = Number(event.currentTarget.value);
-    seekTargetRef.current = target;
+    dragSessionRef.current = {
+      pointerId: event.pointerId,
+      trackId,
+      target,
+    };
+    setIsDragging(true);
+    trySetPointerCapture(event.currentTarget, event.pointerId);
     setDisplayedTime(target);
   };
 
-  const handleSeekEnd = async (_event: React.PointerEvent<HTMLInputElement>) => {
-    const wasDragging = isDraggingRef.current;
-    isPointerDownRef.current = false;
-    isDraggingRef.current = false;
-    const seekTime = seekTargetRef.current;
-    const animationDone = wasDragging
-      ? Promise.resolve()
-      : (seekAnimationPromiseRef.current ?? Promise.resolve());
-
-    try {
-      pendingSeekRef.current = { target: seekTime, startedAt: performance.now() };
-      await Promise.all([playerController.seekTo(seekTime), animationDone]);
-    } finally {
-      playerUIStore.setSeeking(false);
-    }
-  };
-
-  const handleSeekCancel = () => {
-    isPointerDownRef.current = false;
-    isDraggingRef.current = false;
-    cancelSeekAnimation();
-    playerUIStore.setSeeking(false);
-  };
-
-  const handleSeekChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const target = parseFloat(e.target.value);
-    seekTargetRef.current = target;
-
-    if (isDraggingRef.current || !isPointerDownRef.current) {
-      cancelSeekAnimation();
-      setDisplayedTime(target);
+  const handleSeekMove = (event: React.PointerEvent<HTMLInputElement>) => {
+    const session = dragSessionRef.current;
+    if (!session || session.pointerId !== event.pointerId) return;
+    if (session.trackId !== trackIdRef.current) {
+      finishDrag(event.currentTarget, event.pointerId, false);
       return;
     }
 
-    void animateTo(target);
+    const rect = event.currentTarget.getBoundingClientRect();
+    const target = pointerXToSeekTime(event.clientX, rect.left, rect.width, durationRef.current);
+    session.target = target;
+    setDisplayedTime(target);
   };
 
-  const commitKeyboardSeek = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
-      return;
+  const handleInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    // Pointer gestures compute targets directly from `clientX`; `onChange` stays for assistive
+    // technology / keyboard fallback.
+    const activeTrackId = trackIdRef.current;
+    if (dragSessionRef.current || isDisabled || !activeTrackId) return;
+    commitSeek(activeTrackId, Number(event.target.value));
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    const activeTrackId = trackIdRef.current;
+    if (isDisabled || !activeTrackId || !KEYBOARD_SEEK_KEYS.has(event.key)) return;
+
+    const current = keyboardSeekRef.current?.trackId === activeTrackId
+      ? keyboardSeekRef.current.target
+      : displayedTimeRef.current;
+    const max = durationRef.current;
+    let next: number;
+
+    switch (event.key) {
+      case "ArrowLeft":
+      case "ArrowDown":
+        next = current - KEYBOARD_STEP_SEC;
+        break;
+      case "ArrowRight":
+      case "ArrowUp":
+        next = current + KEYBOARD_STEP_SEC;
+        break;
+      case "PageDown":
+        next = current - KEYBOARD_PAGE_STEP_SEC;
+        break;
+      case "PageUp":
+        next = current + KEYBOARD_PAGE_STEP_SEC;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = max;
+        break;
+      default:
+        return;
     }
-    const seekTime = seekTargetRef.current;
-    pendingSeekRef.current = { target: seekTime, startedAt: performance.now() };
-    void playerController.seekTo(seekTime);
+
+    event.preventDefault();
+    event.stopPropagation();
+    const clamped = clampSeekTarget(next, max);
+    keyboardSeekRef.current = { trackId: activeTrackId, target: clamped };
+    setDisplayedTime(clamped);
   };
 
-  const isDisabled = !state.currentTrack || state.status === "loading";
+  const handleKeyUp = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!KEYBOARD_SEEK_KEYS.has(event.key)) return;
+    flushKeyboardSeek(true);
+  };
+
+  const shownTime = hasFiniteDuration ? currentTime : 0;
+  const progressPercent = timeToProgressPercent(shownTime, duration);
 
   return (
-    <div className="group/seek flex w-full items-center gap-2.5">
+    <div
+      className="group/seek flex w-full items-center gap-2.5"
+      onClick={(event) => event.stopPropagation()}
+    >
       <span className="min-w-10 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
-        {formatTime(currentTime)}
+        {formatTime(shownTime)}
       </span>
-      <input
-        type="range"
-        min="0"
-        max={duration || 100}
-        step="any"
-        value={currentTime}
-        onChange={handleSeekChange}
-        onKeyUp={commitKeyboardSeek}
-        onPointerDown={handleSeekStart}
-        onPointerMove={handleSeekMove}
-        onPointerUp={(event) => void handleSeekEnd(event)}
-        onPointerCancel={handleSeekCancel}
-        disabled={isDisabled}
-        className={SEEK_SLIDER}
-        style={{
-          "--slider-progress": `${duration > 0 ? (currentTime / duration) * 100 : 0}%`,
-        } as React.CSSProperties}
-        aria-label="Seek"
-      />
+
+      <div className="relative flex h-5 w-full items-center">
+        <input
+          ref={inputRef}
+          type="range"
+          min={0}
+          max={hasFiniteDuration ? duration : 0}
+          step="any"
+          value={shownTime}
+          onChange={handleInputChange}
+          onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
+          onBlur={() => flushKeyboardSeek(true)}
+          onPointerDown={handleSeekStart}
+          onPointerMove={handleSeekMove}
+          onPointerUp={(event) => finishDrag(event.currentTarget, event.pointerId, true)}
+          onPointerCancel={(event) => finishDrag(event.currentTarget, event.pointerId, false)}
+          onLostPointerCapture={(event) => finishDrag(event.currentTarget, event.pointerId, false)}
+          disabled={isDisabled}
+          aria-label="Seek"
+          aria-valuetext={`${formatTime(shownTime)} of ${formatTime(duration)}`}
+          className="peer absolute inset-0 z-10 h-full w-full cursor-pointer touch-none select-none opacity-0 disabled:cursor-default"
+        />
+
+        {/* Visual rail + thumb are separated from the native input so WebView2, WKWebView,
+            and WebKitGTK render identically and align 1:1 with pointer coordinates. */}
+        <div
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none relative h-1 w-full overflow-hidden rounded-full bg-muted",
+            isDisabled && "opacity-50",
+            !reduceMotion && "transition-[height] duration-150",
+            !isDisabled && hoverCapable && "peer-hover:h-1.5",
+            !isDisabled && isDragging && "h-1.5",
+          )}
+        >
+          <div
+            className="h-full w-full origin-left rounded-full bg-primary"
+            style={{ transform: `scaleX(${progressPercent / 100})` }}
+          />
+        </div>
+
+        <div
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-foreground opacity-0 shadow-sm",
+            !reduceMotion && "transition-opacity duration-150",
+            !isDisabled && "peer-focus-visible:opacity-100",
+            !isDisabled && hoverCapable && "peer-hover:opacity-100",
+            !isDisabled && isDragging && "opacity-100",
+            isDisabled && "hidden",
+          )}
+          style={{ left: `${progressPercent}%` }}
+        />
+
+        {/* Focus ring mirrored onto the rail container since the native input is transparent. */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-1/2 h-3 -translate-y-1/2 rounded-full peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-background"
+        />
+      </div>
+
       <span className="min-w-10 shrink-0 text-xs tabular-nums text-muted-foreground">
         {formatTime(duration)}
       </span>
