@@ -341,7 +341,7 @@ impl MediaMetadata {
 /// A downloaded song's saved cover is a `file://` path; anything else is a URL the shell fetches.
 fn artwork_stream(url: &str) -> Option<RandomAccessStreamReference> {
     if let Some(path) = url.strip_prefix("file://") {
-        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path)).ok()?.get().ok()?;
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path)).ok()?.join().ok()?;
         return RandomAccessStreamReference::CreateFromFile(&file).ok();
     }
     RandomAccessStreamReference::CreateFromUri(&Uri::CreateUri(&HSTRING::from(url)).ok()?).ok()

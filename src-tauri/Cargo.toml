@@ -64,7 +64,7 @@ objc2-foundation = { version = "0.3.2", features = ["NSData", "NSDictionary", "N
 [target.'cfg(target_os = "windows")'.dependencies]
 # Already in the tree via wry; declared to reach ICoreWebView2_19 (memory target level).
 webview2-com = "0.39.1"
-windows = { version = "0.101.0", features = [
+windows = { version = "0.62.2", features = [
   "Foundation",
   "Media",
   "Media_Playback",
