@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use audio_stretch::AudioStretch;
 use rodio::cpal::StreamError;
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
 use rodio::{DeviceTrait, Player, Source};
@@ -122,64 +123,262 @@ impl Source for Respan {
 /// Speed over pitch, as f32 bits: what `Stretch` time-stretches by so the two are independent.
 static TEMPO: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
-/// Decoded samples a deck has consumed: its position in song time, whatever the speed.
+/// Decoded samples a deck has played in song time, whatever the speed.
 type Clock = Arc<AtomicU64>;
 
-/// Counts what the decoder hands out. rodio's own position is wall time once speed isn't 1x.
-struct Clocked {
-    inner: BoxedSource,
-    clock: Clock,
-    samples_per_sec: f64,
+/// Input frames processed per block when time-stretching (~21.3 ms at 48 kHz).
+const STRETCH_CHUNK_FRAMES: usize = 1_024;
+
+/// Wrapper around `AudioStretch<f32>` that is `Send` when `set_freq_map` is never used.
+struct SendStretcher(AudioStretch<f32>);
+
+// SAFETY: `AudioStretch<f32>` is only `!Send` because of `custom_freq_map: Option<Box<dyn Fn(f32) -> f32>>`.
+// `StretchEngine` never calls `set_freq_map`, so that field stays `None` and all other fields are `Send`.
+unsafe impl Send for SendStretcher {}
+
+struct StretchEngine {
+    stretcher: SendStretcher,
+    channels: usize,
+    in_planar: Vec<Vec<f32>>,
+    out_planar: Vec<Vec<f32>>,
+    out_interleaved: Vec<f32>,
+    out_pos: usize,
+    /// Song samples represented by each output sample in `out_interleaved`.
+    out_song_step: f64,
+    /// Carries fractional output frame remainders across blocks so ratios do not drift.
+    out_ratio_acc: f64,
+    primed: bool,
+    /// Song frames currently buffered inside the stretcher's STFT window.
+    in_flight_frames: f64,
+    inner_eof: bool,
+    flushed: bool,
+    draining_to_direct: bool,
 }
 
-impl Iterator for Clocked {
-    type Item = rodio::Sample;
+impl StretchEngine {
+    fn new(channels: usize, sample_rate: u32) -> Self {
+        let mut stretcher = AudioStretch::<f32>::new();
+        stretcher.preset_default(channels, sample_rate as f32, false);
+        stretcher.set_transpose_factor(1.0, 0.0);
 
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        let sample = self.inner.next()?;
-        self.clock.fetch_add(1, Ordering::Relaxed);
-        Some(sample)
+        let max_buf = stretcher
+            .output_seek_length(8.0)
+            .max(STRETCH_CHUNK_FRAMES)
+            .max(1);
+        Self {
+            stretcher: SendStretcher(stretcher),
+            channels,
+            in_planar: vec![vec![0.0; max_buf]; channels],
+            out_planar: vec![vec![0.0; max_buf * 4]; channels],
+            out_interleaved: Vec::with_capacity(max_buf * channels * 2),
+            out_pos: 0,
+            out_song_step: 1.0,
+            out_ratio_acc: 0.0,
+            primed: false,
+            in_flight_frames: 0.0,
+            inner_eof: false,
+            flushed: false,
+            draining_to_direct: false,
+        }
     }
-}
 
-impl Source for Clocked {
-    fn current_span_len(&self) -> Option<usize> {
-        self.inner.current_span_len()
+    fn reset(&mut self) {
+        self.stretcher.0.reset();
+        self.out_interleaved.clear();
+        self.out_pos = 0;
+        self.out_song_step = 1.0;
+        self.out_ratio_acc = 0.0;
+        self.primed = false;
+        self.in_flight_frames = 0.0;
+        self.inner_eof = false;
+        self.flushed = false;
+        self.draining_to_direct = false;
     }
-    fn channels(&self) -> rodio::ChannelCount {
-        self.inner.channels()
+
+    fn ensure_in_capacity(&mut self, frames: usize) {
+        if self.in_planar[0].len() < frames {
+            for ch in &mut self.in_planar {
+                ch.resize(frames, 0.0);
+            }
+        }
     }
-    fn sample_rate(&self) -> rodio::SampleRate {
-        self.inner.sample_rate()
+
+    fn ensure_out_capacity(&mut self, frames: usize) {
+        if self.out_planar[0].len() < frames {
+            for ch in &mut self.out_planar {
+                ch.resize(frames, 0.0);
+            }
+        }
     }
-    fn total_duration(&self) -> Option<Duration> {
-        self.inner.total_duration()
+
+    /// Pulls up to `max_frames` complete frames from `inner` into `in_planar`.
+    fn pull_frames(
+        &mut self,
+        inner: &mut BoxedSource,
+        max_frames: usize,
+        input_samples_cursor: &mut u64,
+    ) -> usize {
+        self.ensure_in_capacity(max_frames);
+        let mut got = 0;
+        while got < max_frames {
+            let Some(first) = inner.next() else {
+                self.inner_eof = true;
+                break;
+            };
+            self.in_planar[0][got] = first;
+            let mut complete = true;
+            for ch in 1..self.channels {
+                if let Some(sample) = inner.next() {
+                    self.in_planar[ch][got] = sample;
+                } else {
+                    self.inner_eof = true;
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                break;
+            }
+            *input_samples_cursor += self.channels as u64;
+            got += 1;
+        }
+        got
     }
-    fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
-        self.inner.try_seek(position)?;
-        let samples = position.as_secs_f64() * self.samples_per_sec;
-        self.clock.store(samples as u64, Ordering::Relaxed);
-        Ok(())
+
+    fn append_interleaved(out: &mut Vec<f32>, planar: &[Vec<f32>], frames: usize) {
+        for f in 0..frames {
+            for ch in planar {
+                out.push(ch[f]);
+            }
+        }
+    }
+
+    fn push_output(&mut self, frames: usize, song_frames_covered: f64) {
+        self.out_interleaved.clear();
+        self.out_pos = 0;
+        Self::append_interleaved(&mut self.out_interleaved, &self.out_planar, frames);
+        self.out_song_step = if frames > 0 {
+            song_frames_covered / frames as f64
+        } else {
+            0.0
+        };
+    }
+
+    fn append_tail(&mut self, tail_frames: usize, rate: f32) {
+        if tail_frames == 0 {
+            return;
+        }
+        let mut tail_planar = vec![vec![0.0f32; tail_frames]; self.channels];
+        self.stretcher
+            .0
+            .flush_with_rate(&mut tail_planar, tail_frames, rate);
+        Self::append_interleaved(&mut self.out_interleaved, &tail_planar, tail_frames);
+    }
+
+    fn flush_remaining(&mut self, rate: f32) -> bool {
+        if self.flushed || self.in_flight_frames <= 0.0 {
+            return false;
+        }
+        let tail_frames = ((self.in_flight_frames / rate as f64).round() as usize).max(1);
+        self.ensure_out_capacity(tail_frames);
+        self.stretcher
+            .0
+            .flush_with_rate(&mut self.out_planar, tail_frames, rate);
+        let covered = self.in_flight_frames;
+        self.in_flight_frames = 0.0;
+        self.flushed = true;
+        self.push_output(tail_frames, covered);
+        true
+    }
+
+    /// Fills `out_interleaved` with the next block. Returns `false` when nothing remains.
+    fn fill_next_block(
+        &mut self,
+        inner: &mut BoxedSource,
+        tempo: f32,
+        input_samples_cursor: &mut u64,
+    ) -> bool {
+        if self.draining_to_direct {
+            return self.flush_remaining(1.0);
+        }
+
+        if !self.primed {
+            let seek_len = self.stretcher.0.output_seek_length(tempo);
+            let got = self.pull_frames(inner, seek_len, input_samples_cursor);
+            if got == 0 {
+                return false;
+            }
+            self.stretcher.0.reset();
+            if got < seek_len {
+                // Short tail left before EOF: pad for pre-roll and flush only the real audio.
+                for ch in 0..self.channels {
+                    self.in_planar[ch][got..seek_len].fill(0.0);
+                }
+                self.stretcher.0.output_seek(&self.in_planar, seek_len);
+                let out_frames = ((got as f64 / tempo as f64).round() as usize).max(1);
+                self.ensure_out_capacity(out_frames);
+                self.stretcher
+                    .0
+                    .flush_with_rate(&mut self.out_planar, out_frames, tempo);
+                self.primed = true;
+                self.in_flight_frames = 0.0;
+                self.flushed = true;
+                self.push_output(out_frames, got as f64);
+                return true;
+            }
+            self.stretcher.0.output_seek(&self.in_planar, seek_len);
+            self.primed = true;
+            self.in_flight_frames = seek_len as f64;
+        }
+
+        if self.inner_eof {
+            return self.flush_remaining(tempo);
+        }
+
+        let got = self.pull_frames(inner, STRETCH_CHUNK_FRAMES, input_samples_cursor);
+        if got == 0 {
+            return self.flush_remaining(tempo);
+        }
+
+        let target_out = got as f64 / tempo as f64 + self.out_ratio_acc;
+        let out_frames = (target_out.round() as usize).max(1);
+        self.out_ratio_acc = target_out - out_frames as f64;
+        self.ensure_out_capacity(out_frames);
+        self.stretcher
+            .0
+            .process(&self.in_planar, got, &mut self.out_planar, out_frames);
+        self.push_output(out_frames, got as f64);
+
+        if self.inner_eof && !self.flushed && self.in_flight_frames > 0.0 {
+            let tail_frames = ((self.in_flight_frames / tempo as f64).round() as usize).max(1);
+            self.append_tail(tail_frames, tempo);
+            let total_out = out_frames + tail_frames;
+            self.out_song_step = (got as f64 + self.in_flight_frames) / total_out as f64;
+            self.in_flight_frames = 0.0;
+            self.flushed = true;
+        }
+        true
     }
 }
 
 enum Stage {
-    Direct(Clocked),
-    Stretched(Box<rodio_wsola::Wsola<Clocked>>),
-    Swapping,
+    Direct,
+    Stretched,
 }
 
 /**
  * Time-stretches by `TEMPO` without changing pitch, so speed and pitch are separate (#186).
  *
  * Pitch is the player's resampling speed; this undoes its tempo change and applies the chosen
- * one. At 1 it steps out of the way entirely rather than running WSOLA for nothing.
- *
- * ponytail: WSOLA smears transients a little at large ratios. Swap in a phase-vocoder stretcher
- * (signalsmith-stretch, which needs bindgen) if that ever matters.
+ * one. At 1 it passes samples straight through without stretching.
  */
 struct Stretch {
+    inner: BoxedSource,
+    clock: Clock,
+    samples_per_sec: f64,
+    song_samples_cursor: f64,
+    input_samples_cursor: u64,
+    engine: Option<Box<StretchEngine>>,
     stage: Stage,
     tempo: f32,
     channels: rodio::ChannelCount,
@@ -188,24 +387,59 @@ struct Stretch {
 }
 
 impl Stretch {
-    fn new(inner: Clocked) -> Self {
+    fn new(inner: BoxedSource, clock: Clock, samples_per_sec: f64) -> Self {
         let (channels, sample_rate) = (inner.channels(), inner.sample_rate());
-        Self { stage: Stage::Direct(inner), tempo: 1.0, channels, sample_rate, frame_position: 0 }
+        Self {
+            inner,
+            clock,
+            samples_per_sec,
+            song_samples_cursor: 0.0,
+            input_samples_cursor: 0,
+            engine: None,
+            stage: Stage::Direct,
+            tempo: 1.0,
+            channels,
+            sample_rate,
+            frame_position: 0,
+        }
     }
 
     fn retarget(&mut self, tempo: f32) {
         self.tempo = tempo;
-        self.stage = match std::mem::replace(&mut self.stage, Stage::Swapping) {
-            Stage::Stretched(stretched) if tempo == 1.0 => Stage::Direct((*stretched).into_inner()),
-            Stage::Stretched(mut stretched) => {
-                stretched.set_speed(tempo);
-                Stage::Stretched(stretched)
+        match self.stage {
+            Stage::Direct if tempo != 1.0 => {
+                if self.engine.is_none() {
+                    self.engine = Some(Box::new(StretchEngine::new(
+                        self.channels.get() as usize,
+                        self.sample_rate.get(),
+                    )));
+                }
+                if let Some(engine) = self.engine.as_deref_mut() {
+                    engine.reset();
+                }
+                self.stage = Stage::Stretched;
             }
-            Stage::Direct(direct) if tempo != 1.0 => {
-                Stage::Stretched(Box::new(rodio_wsola::Wsola::new(direct, tempo)))
+            Stage::Stretched if tempo == 1.0 => {
+                if let Some(engine) = self.engine.as_deref_mut() {
+                    engine.draining_to_direct = true;
+                }
             }
-            stage => stage,
-        };
+            Stage::Stretched => {
+                if let Some(engine) = self.engine.as_deref_mut() {
+                    engine.draining_to_direct = false;
+                    if engine.flushed {
+                        engine.primed = false;
+                        engine.flushed = false;
+                    }
+                }
+            }
+            Stage::Direct => {}
+        }
+    }
+
+    fn store_clock(&self) {
+        let clamped = (self.song_samples_cursor.round() as u64).min(self.input_samples_cursor);
+        self.clock.store(clamped, Ordering::Relaxed);
     }
 }
 
@@ -221,11 +455,43 @@ impl Iterator for Stretch {
                 self.retarget(tempo);
             }
         }
-        let sample = match &mut self.stage {
-            Stage::Direct(direct) => direct.next(),
-            Stage::Stretched(stretched) => stretched.next(),
-            Stage::Swapping => None,
-        }?;
+
+        let sample = match self.stage {
+            Stage::Direct => {
+                let sample = self.inner.next()?;
+                self.input_samples_cursor += 1;
+                self.song_samples_cursor += 1.0;
+                self.store_clock();
+                sample
+            }
+            Stage::Stretched => loop {
+                let engine = self.engine.as_deref_mut()?;
+                if engine.out_pos < engine.out_interleaved.len() {
+                    let sample = engine.out_interleaved[engine.out_pos];
+                    engine.out_pos += 1;
+                    self.song_samples_cursor += engine.out_song_step;
+                    self.store_clock();
+                    break sample;
+                }
+                if !engine.fill_next_block(
+                    &mut self.inner,
+                    self.tempo,
+                    &mut self.input_samples_cursor,
+                ) {
+                    if engine.draining_to_direct {
+                        engine.reset();
+                        self.stage = Stage::Direct;
+                        let sample = self.inner.next()?;
+                        self.input_samples_cursor += 1;
+                        self.song_samples_cursor += 1.0;
+                        self.store_clock();
+                        break sample;
+                    }
+                    return None;
+                }
+            },
+        };
+
         self.frame_position = (self.frame_position + 1) % self.channels.get() as usize;
         Some(sample)
     }
@@ -233,9 +499,9 @@ impl Iterator for Stretch {
 
 impl Source for Stretch {
     fn current_span_len(&self) -> Option<usize> {
-        match &self.stage {
-            Stage::Direct(direct) => direct.current_span_len(),
-            _ => None,
+        match self.stage {
+            Stage::Direct => self.inner.current_span_len(),
+            Stage::Stretched => None,
         }
     }
     fn channels(&self) -> rodio::ChannelCount {
@@ -249,11 +515,26 @@ impl Source for Stretch {
     }
     /// `position` is in stretched time, the way rodio's own speed adapter passes it on.
     fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
-        match &mut self.stage {
-            Stage::Direct(direct) => direct.try_seek(position),
-            Stage::Stretched(stretched) => stretched.try_seek(position),
-            Stage::Swapping => Ok(()),
+        let song_pos = if self.tempo == 1.0 {
+            position
+        } else {
+            position.mul_f32(self.tempo)
+        };
+        self.inner.try_seek(song_pos)?;
+
+        let target_samples = song_pos.as_secs_f64() * self.samples_per_sec;
+        self.song_samples_cursor = target_samples;
+        self.input_samples_cursor = target_samples.round() as u64;
+        self.clock.store(self.input_samples_cursor, Ordering::Relaxed);
+        self.frame_position = 0;
+
+        if let Some(engine) = self.engine.as_deref_mut() {
+            engine.reset();
         }
+        if self.tempo == 1.0 {
+            self.stage = Stage::Direct;
+        }
+        Ok(())
     }
 }
 
@@ -1058,12 +1339,11 @@ impl Engine {
                 deck.clock = Clock::default();
                 deck.samples_per_sec =
                     source.sample_rate().get() as f64 * source.channels().get() as f64;
-                let clocked = Clocked {
-                    inner: source,
-                    clock: deck.clock.clone(),
-                    samples_per_sec: deck.samples_per_sec,
-                };
-                deck.sink.append(Respan::new(Box::new(Stretch::new(clocked))));
+                deck.sink.append(Respan::new(Box::new(Stretch::new(
+                    source,
+                    deck.clock.clone(),
+                    deck.samples_per_sec,
+                ))));
                 deck.track_id = Some(track_id);
                 deck.duration_sec = duration;
                 deck.health = health;
@@ -1432,18 +1712,17 @@ mod tests {
         out.count()
     }
 
+    // Serializes tests that mutate the global `TEMPO`.
+    static TEST_TEMPO_GUARD: Mutex<()> = Mutex::new(());
+
     // One test, since `TEMPO` is process-wide and tests run in parallel.
     #[test]
     fn stretch_changes_length_not_pitch_and_steps_aside_at_one() {
+        let _guard = TEST_TEMPO_GUARD.lock().unwrap();
         let stretched = |tempo: f32| {
             let clock = Clock::default();
-            let clocked = Clocked {
-                inner: Box::new(Unspanned(48_000)),
-                clock: clock.clone(),
-                samples_per_sec: 48_000.0,
-            };
             TEMPO.store(tempo.to_bits(), Ordering::Relaxed);
-            let stretch = Stretch::new(clocked);
+            let stretch = Stretch::new(Box::new(Unspanned(48_000)), clock.clone(), 48_000.0);
             let rate = stretch.sample_rate().get();
             let produced = stretch.count();
             (produced, rate, clock.load(Ordering::Relaxed))
@@ -1454,9 +1733,48 @@ mod tests {
         assert_eq!(rate, 48_000, "the rate, and so the pitch, is untouched");
         assert_eq!(clock, 48_000, "the clock counts song time, not output");
 
-        let (produced, _, _) = stretched(1.0);
+        let (produced, _, clock) = stretched(1.0);
         TEMPO.store(1.0f32.to_bits(), Ordering::Relaxed);
         assert_eq!(produced, 48_000, "at 1x every sample passes straight through");
+        assert_eq!(clock, 48_000);
+    }
+
+    #[test]
+    fn stretch_clock_tracks_consumed_output_mid_playback() {
+        let _guard = TEST_TEMPO_GUARD.lock().unwrap();
+        let clock = Clock::default();
+        TEMPO.store(1.06f32.to_bits(), Ordering::Relaxed);
+
+        let total_frames = 48_000 * 2;
+        let mut stretch = Stretch::new(
+            Box::new(Unspanned(total_frames)),
+            clock.clone(),
+            48_000.0,
+        );
+
+        // First output sample must not jump ahead by the full STFT pre-roll (~5,930 frames).
+        assert!(stretch.next().is_some());
+        let after_first = clock.load(Ordering::Relaxed);
+        assert!(
+            after_first <= 8,
+            "clock must track heard output rather than read-ahead: got {after_first}"
+        );
+
+        // Midway through stretched output (~1 s of 2 s track), clock should be near ~1 s.
+        let half_out = ((total_frames as f64 / 1.06) * 0.5) as usize;
+        for _ in 1..half_out {
+            assert!(stretch.next().is_some());
+        }
+        let mid_clock = clock.load(Ordering::Relaxed);
+        assert!(
+            (46_000..50_000).contains(&mid_clock),
+            "mid-playback clock should be near 48,000 song samples, got {mid_clock}"
+        );
+
+        // Drain to EOF and confirm clock lands at the exact song end.
+        let _ = stretch.by_ref().count();
+        assert_eq!(clock.load(Ordering::Relaxed), total_frames as u64);
+        TEMPO.store(1.0f32.to_bits(), Ordering::Relaxed);
     }
 
     #[test]
