@@ -1,13 +1,11 @@
 /*!
- * Opus playback: symphonia demuxes, libopus decodes.
+ * Opus playback: Symphonia reads the container and libopus decodes the audio.
  *
- * symphonia has no built-in Opus decoder — not a missing feature flag, it is simply not
- * included — and YouTube serves Opus-in-WebM for the large majority of tracks at `high` quality, and
- * as the *only* audio offered for many of them. So the container is read with symphonia, which
- * already handles Matroska and Ogg, and the packets inside go to libopus.
+ * Symphonia does not include an Opus decoder. YouTube often provides Opus in WebM, sometimes
+ * as the only available audio format. Symphonia reads WebM and Ogg containers; libopus decodes
+ * their Opus packets.
  *
- * Everything else — AAC, FLAC, MP3, ALAC, Vorbis, WAV — stays on `rodio::Decoder`, which does
- * have decoders for those. This module exists for exactly one codec.
+ * Other formats use `rodio::Decoder`. This module handles Opus only.
  */
 
 use std::collections::VecDeque;
@@ -31,28 +29,16 @@ const MAX_FRAME_SAMPLES: usize = 5_760;
 /// Whether a mime type names something only libopus can decode.
 pub(crate) fn is_opus(mime_type: &str) -> bool {
     let lowered = mime_type.to_ascii_lowercase();
-    /*
-     * `audio/webm` on its own counts. YouTube labels the Opus tier
-     * `audio/webm; codecs="opus"`, but a truncated or generic label still means Opus in
-     * practice — WebM carries no other audio codec that symphonia would want instead, and
-     * guessing wrong here costs one failed load rather than silence.
-     */
+    // YouTube's WebM audio uses Opus, even when the MIME type omits the codec name.
     lowered.contains("opus") || lowered.contains("webm")
 }
 
 /**
- * The container a stored body actually is, read from its own first bytes.
+ * Detects a stored file's container from its first bytes.
  *
- * For anything already on disk the declared mime type is not evidence. `Track.mimeType`
- * describes what was resolved for *streaming*, and a row that came from a playlist listing
- * carries none at all — so a downloaded track falls back to `audio/mp4` while the bytes on disk
- * are very often Opus in WebM. That misroute sent the file to rodio, which parsed the Matroska
- * fine and then had no Opus decoder to hand the packets to: "the format of the data has not been
- * recognized", for a track that had downloaded perfectly.
- *
- * Rewinds before returning, so the caller hands the decoder a reader at the start.
- * `None` means the bytes look like nothing recognised and the declared type is as good a guess
- * as any.
+ * Stored files may have a different MIME type from the one used for streaming. Detecting the
+ * container here lets Opus files use the correct decoder. The reader is rewound before return.
+ * Returns `None` when the bytes do not match a known container.
  */
 pub(crate) fn sniff_container_mime(
     reader: &mut (impl std::io::Read + std::io::Seek),
@@ -96,16 +82,11 @@ fn container_mime_of(header: &[u8]) -> Option<&'static str> {
 }
 
 /**
- * How long the track is, according to the container.
+ * Gets the track duration from the container metadata.
  *
- * `duration` is a count in whatever unit the container keeps time in — Matroska's default is
- * milliseconds, Ogg's is samples — so it only means anything through the track's own time base.
- * Dividing it by the sample rate instead came out 48× short against WebM, which read as a
- * three-second song: with crossfade on, `remaining` was inside the fade window from the first
- * tick and the queue raced through fifteen tracks in twenty seconds.
- *
- * `None` means the container did not say, and the caller falls back to the duration the provider
- * already reported for the track.
+ * Container durations use different units, so convert them with the container's time base.
+ * Returns `None` if the metadata is missing or invalid; the caller can then use the provider's
+ * duration.
  */
 fn container_duration(
     time_base: Option<TimeBase>,
@@ -146,20 +127,15 @@ pub(crate) struct OpusSource {
     /// Reused across packets so decoding does not allocate per frame.
     scratch: Vec<f32>,
     total_duration: Option<Duration>,
-    /// Initial encoder pre-skip in samples, kept for seeks back to 0.
+    /// Initial samples to skip, saved so seeking to the start skips them again.
     initial_skip_samples: usize,
-    /// Samples the encoder asks to be thrown away — the codec's own warm-up, not audio.
+    /// Samples to skip at the current position because they are encoder warm-up.
     skip_samples: usize,
     exhausted: bool,
 }
 
 impl OpusSource {
-    /**
-     * Opens a reader as an Opus stream.
-     *
-     * Fails when the container holds no Opus track, which is the caller's cue that this was the
-     * wrong path and rodio should have it instead.
-     */
+    /// Opens an Opus stream. Fails if the container has no Opus track.
     pub(crate) fn new(
         source: Box<dyn MediaSource>,
         mime_type: &str,
@@ -267,13 +243,7 @@ impl OpusSource {
                     self.exhausted = true;
                     return false;
                 }
-                /*
-                 * A stalled fetch, not a finished track. `BufferReader` times out a read that
-                 * has waited too long for bytes that are still on their way — the fill behind it
-                 * only gives up for real by marking the buffer failed, and *that* is what turns
-                 * into `Ok(None)` or `UnexpectedEof` above. Latching `exhausted` on a bare timeout is what
-                 * let a slow range end a track that was still downloading fine.
-                 */
+                // The download may still be active. Retry timeouts instead of ending playback.
                 Err(SymphoniaError::IoError(error))
                     if error.kind() == std::io::ErrorKind::TimedOut =>
                 {
@@ -293,11 +263,7 @@ impl OpusSource {
             let frames = match self.decoder.decode_float(&packet.data, &mut self.scratch, false) {
                 Ok(frames) => frames,
                 Err(error) => {
-                    /*
-                     * One bad packet is not a dead track — a range that arrived torn will
-                     * produce one, and dropping it costs a few milliseconds of audio where
-                     * giving up costs the song.
-                     */
+                    // Skip a bad packet and keep decoding the rest of the track.
                     eprintln!("[internal][tauri][warn] opus packet dropped: {error}");
                     continue;
                 }
@@ -385,11 +351,7 @@ impl Source for OpusSource {
                 rodio::source::SeekError::NotSupported { underlying_source: "OpusSource" }
             })?;
 
-        /*
-         * Everything decoded before the seek belongs to where the track *was*. The decoder also
-         * has to forget its inter-frame state, or the first frames after a jump are reconstructed
-         * against samples from somewhere else entirely and arrive as a burst of noise.
-         */
+        // Discard buffered audio and reset decoder history so playback resumes cleanly.
         self.pending.clear();
         self.exhausted = false;
         self.skip_samples = if position.is_zero() {

@@ -120,13 +120,13 @@ impl Source for Respan {
     }
 }
 
-/// Speed over pitch, as f32 bits: what `Stretch` time-stretches by so the two are independent.
+/// Tempo factor used by `Stretch`, stored as f32 bits.
 static TEMPO: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
-/// Decoded samples a deck has played in song time, whatever the speed.
+/// Number of source samples played, independent of playback speed.
 type Clock = Arc<AtomicU64>;
 
-/// Input frames processed per block when time-stretching (~21.3 ms at 48 kHz).
+/// Frames processed per block (about 21 ms at 48 kHz).
 const STRETCH_CHUNK_FRAMES: usize = 1_024;
 
 fn sanitize_tempo(tempo: f32) -> f32 {
@@ -137,11 +137,11 @@ fn sanitize_tempo(tempo: f32) -> f32 {
     }
 }
 
-/// Wrapper around `AudioStretch<f32>` that is `Send` when `set_freq_map` is never used.
+/// Makes `AudioStretch` safe to move between threads while its custom map is unused.
 struct SendStretcher(AudioStretch<f32>);
 
-// SAFETY: `AudioStretch<f32>` is only `!Send` because of `custom_freq_map: Option<Box<dyn Fn(f32) -> f32>>`.
-// `StretchEngine` never calls `set_freq_map`, so that field stays `None` and all other fields are `Send`.
+// SAFETY: The only non-Send field is the optional custom frequency map. We never set it,
+// so it stays empty and the remaining fields are Send.
 unsafe impl Send for SendStretcher {}
 
 struct StretchEngine {
@@ -153,7 +153,7 @@ struct StretchEngine {
     out_pos: usize,
     /// Song samples represented by each output sample in `out_interleaved`.
     out_song_step: f64,
-    /// Carries fractional output frame remainders across blocks so ratios do not drift.
+    /// Keeps fractional frames between blocks to avoid tempo drift.
     out_ratio_acc: f64,
     primed: bool,
     /// Song frames currently buffered inside the stretcher's STFT window.
@@ -219,7 +219,7 @@ impl StretchEngine {
         }
     }
 
-    /// Pulls up to `max_frames` complete frames from `inner` into `in_planar`.
+    /// Reads up to `max_frames` complete frames from the source.
     fn pull_frames(
         &mut self,
         inner: &mut BoxedSource,
@@ -299,7 +299,7 @@ impl StretchEngine {
         true
     }
 
-    /// Fills `out_interleaved` with the next block. Returns `false` when nothing remains.
+    /// Creates the next output block. Returns `false` when playback has ended.
     fn fill_next_block(
         &mut self,
         inner: &mut BoxedSource,
@@ -318,7 +318,7 @@ impl StretchEngine {
             }
             self.stretcher.0.reset();
             if got < seek_len {
-                // Short tail left before EOF: pad for pre-roll and flush only the real audio.
+                // Pad short tracks so the stretcher can start, then output only real audio.
                 for ch in 0..self.channels {
                     self.in_planar[ch][got..seek_len].fill(0.0);
                 }
@@ -375,10 +375,8 @@ enum Stage {
 }
 
 /**
- * Time-stretches by `TEMPO` without changing pitch, so speed and pitch are separate (#186).
- *
- * Pitch is the player's resampling speed; this undoes its tempo change and applies the chosen
- * one. At 1 it passes samples straight through without stretching.
+ * Changes tempo without changing pitch. The player's speed control changes both, so this
+ * applies the remaining tempo adjustment. At 1x, samples pass through unchanged.
  */
 struct Stretch {
     inner: BoxedSource,
@@ -456,7 +454,7 @@ impl Iterator for Stretch {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        // Only between frames: swapping mid-frame would hand left samples to the right channel.
+        // Change modes only between frames so left and right channels stay aligned.
         if self.frame_position == 0 {
             let tempo = sanitize_tempo(f32::from_bits(TEMPO.load(Ordering::Relaxed)));
             if tempo != self.tempo {
@@ -534,7 +532,7 @@ impl Source for Stretch {
     fn total_duration(&self) -> Option<Duration> {
         None
     }
-    /// `position` is in stretched time, the way rodio's own speed adapter passes it on.
+    /// Rodio passes the seek position in playback time; convert it back to source time.
     fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
         let tempo = sanitize_tempo(f32::from_bits(TEMPO.load(Ordering::Relaxed)));
         if tempo != self.tempo {

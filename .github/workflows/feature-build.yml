@@ -1,9 +1,7 @@
-# Feature-branch CI & on-demand multiplatform build workflow.
+# CI for feature branches, with optional installer builds.
 #
-# - Triggers on pushes to any non-main branch and manual `workflow_dispatch` (no `pull_request`).
-# - Ordinary pushes run `frontend-verify`, `rust-test` (Linux & Windows), and non-blocking
-#   `rust-test-macos` (tests & clippy only; no macOS artifacts).
-# - `workflow_dispatch` also builds unsigned Linux and Windows (x64 & ARM64) installer artifacts.
+# Pushes run frontend checks and Rust tests on Linux and Windows. macOS checks are non-blocking.
+# Manually starting the workflow also builds unsigned Linux and Windows installers.
 name: Feature Branch CI & Builds
 
 on:
