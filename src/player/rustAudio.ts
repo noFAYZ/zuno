@@ -194,6 +194,9 @@ export function releaseMediaServer(): Promise<number> {
  * one tick: past that the engine has paused or stalled, and guessing further would run ahead.
  */
 export function getCurrentTime(): number {
+  // `-Infinity` freezes the clock when paused, seeked, or stopped; without this guard,
+  // `now - (-Infinity)` becomes `+Infinity` and clamps to `+300 ms` instead of `0`.
+  if (!Number.isFinite(positionAt)) return positionSec;
   const elapsedSec = Math.min(performance.now() - positionAt, 300) / 1000;
   return elapsedSec > 0 ? positionSec + elapsedSec * rate : positionSec;
 }
