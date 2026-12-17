@@ -27,45 +27,45 @@ tauri-plugin-localhost = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-native-certs = "0.8"
-base64 = "0.22"
+base64 = "0.23.1"
 url = "2.5"
-keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service"] }
-discord-rich-presence = "0.2"
+keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store", "zbus-secret-service-keyring-store"] }
+discord-rich-presence = "1.1.0"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-dialog = "2"
 md5 = "0.8.0"
-lofty = "0.24.0"
-notify = "8.2.0"
+lofty = "0.26.0"
+notify = "9.0.0"
 futures-util = "0.3.33"
 # Already in the tree via tauri; declared directly for `sleep` in the range-retry backoff
 # and the semaphore that serialises playback fills.
 tokio = { version = "1", features = ["sync", "time"] }
-rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-all"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-all"] }
 # Demuxing only, and pinned to the version rodio already pulls so the binary carries one copy
 # of the Matroska/Ogg readers rather than two.
-symphonia = { version = "0.5", default-features = false, features = ["mkv", "ogg"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["mkv", "ogg"] }
 # libopus, built from source via cmake. symphonia has no Opus decoder at all, and YouTube
 # serves Opus-in-WebM for the large majority of tracks at `high` — and as the *only* audio
 # offered for many of them, so preferring AAC is not an alternative.
-opus = "0.3.1"
+opus = "0.4.0"
 # Was macOS-only (the session encryption key); account slot ids need it on every platform now.
-rand = "0.8"
+rand = "0.10.5"
 rodio-wsola = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-aes-gcm = "0.10"
+aes-gcm = "0.11.1"
 block2 = "0.6.2"
 objc2 = "0.6.4"
 objc2-foundation = { version = "0.3.2", features = ["NSData", "NSDictionary", "NSGeometry", "NSObject", "NSString", "NSValue", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Already in the tree via wry; declared to reach ICoreWebView2_19 (memory target level).
-webview2-com = "0.38"
-windows = { version = "0.61.3", features = [
+webview2-com = "0.39.1"
+windows = { version = "0.101.0", features = [
   "Foundation",
   "Media",
   "Media_Playback",
@@ -86,7 +86,7 @@ windows = { version = "0.61.3", features = [
 # zbus: souvlaki's dbus backend drains one event per second, so MPRIS lagged tracks behind (#182).
 souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 # Already in the tree via tauri; used to size the sign-in window's address bar in GTK's box.
-gtk = "0.18"
+gtk = "0.19.0"
 webkit2gtk-nvidia-quirk = "2.3.0"
 
 
