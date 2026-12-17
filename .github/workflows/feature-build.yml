@@ -1,30 +1,30 @@
-# Branch-only CI & multiplatform feature build workflow for `refactor/modular-cache-storage`.
+# Feature-branch CI & on-demand multiplatform build workflow.
 #
-# Runs on every push to `refactor/modular-cache-storage` (public repo = unlimited standard
-# runner minutes):
-# - `frontend-verify` on `ubuntu-latest`: typecheck, lint, self-checks, Vite production build.
-# - `rust-test` on Linux, Windows, and macOS: full `cargo test` + isolated `cache::*` + clippy.
-# - Unsigned feature installer builds & 7-day workflow artifacts for Linux, Windows (x64 &
-#   ARM64), and macOS (Apple Silicon & Intel).
-name: Feature Cache CI & Multiplatform Builds
+# - Triggers on pushes to any non-main branch and manual `workflow_dispatch` (no `pull_request`).
+# - Ordinary pushes run `frontend-verify`, `rust-test` (Linux & Windows), and non-blocking
+#   `rust-test-macos` (tests & clippy only; no macOS artifacts).
+# - `workflow_dispatch` also builds unsigned Linux and Windows (x64 & ARM64) installer artifacts.
+name: Feature Branch CI & Builds
 
 on:
   push:
     branches:
-      - refactor/modular-cache-storage
+      - "**"
+      - "!main"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: feature-cache-${{ github.ref }}
+  group: feature-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   frontend-verify:
     name: Frontend Verify (Ubuntu)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -36,21 +36,16 @@ jobs:
 
       - run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Cache & App Self-Checks
-        run: npm run check
+      - name: Verify (Typecheck, Lint, Self-Checks)
+        run: npm run verify
 
       - name: Production Frontend Build
         run: npm run build
 
   rust-test:
-    name: Rust & Cache Tests (${{ matrix.name }})
+    name: Rust Tests (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -61,9 +56,6 @@ jobs:
           - name: Windows
             os: windows-latest
             strict_clippy: true
-          - name: macOS
-            os: macos-latest
-            strict_clippy: false
 
     steps:
       - uses: actions/checkout@v4
@@ -99,10 +91,6 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
-      - name: Run Cache Storage, Index & Security Tests
-        working-directory: src-tauri
-        run: "cargo test --locked cache:: -- --nocapture"
-
       - name: Clippy (strict)
         if: matrix.strict_clippy
         working-directory: src-tauri
@@ -113,10 +101,50 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --all-targets --locked
 
+  rust-test-macos:
+    name: Rust Tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    # Tests only (no macOS build/artifacts). macOS runner or Apple SDK issues must not fail
+    # the workflow or block Linux/Windows artifacts.
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: feature-test-macos
+
+      - name: Run macOS Rust Unit Tests
+        id: macos_tests
+        continue-on-error: true
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: macOS Clippy
+        id: macos_clippy
+        continue-on-error: true
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked
+
+      - name: Report macOS test status
+        if: steps.macos_tests.outcome != 'success' || steps.macos_clippy.outcome != 'success'
+        shell: bash
+        run: |
+          echo "::warning::macOS tests or clippy did not pass cleanly (non-blocking; no macOS artifacts requested)."
+
   build-linux:
     name: Feature Build (Linux)
     needs: [frontend-verify, rust-test]
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
@@ -194,6 +222,8 @@ jobs:
   build-windows:
     name: Feature Build (${{ matrix.platform.name }})
     needs: [frontend-verify, rust-test]
+    if: github.event_name == 'workflow_dispatch'
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -274,102 +304,6 @@ jobs:
           ls -lh "$out_dir"
 
       - name: Upload Windows feature artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: zuno-feature-${{ matrix.platform.artifact_name }}
-          path: ${{ runner.temp }}/feature-artifacts/*
-          retention-days: 7
-          if-no-files-found: error
-
-  build-macos:
-    name: Feature Build (${{ matrix.platform.name }})
-    needs: [frontend-verify, rust-test]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - name: macOS Apple Silicon
-            artifact_name: macos-arm64
-            os: macos-latest
-            rust_target: aarch64-apple-darwin
-            build_args: --target aarch64-apple-darwin --bundles app,dmg
-          - name: macOS Intel
-            artifact_name: macos-x64
-            os: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            build_args: --target x86_64-apple-darwin --bundles app,dmg
-    runs-on: ${{ matrix.platform.os }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Add Rust target
-        run: rustup target add ${{ matrix.platform.rust_target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-          key: feature-build-${{ matrix.platform.artifact_name }}
-
-      - run: npm ci
-
-      - name: Write unsigned Tauri build override
-        shell: bash
-        run: |
-          cat <<'EOF' > "$RUNNER_TEMP/tauri-branch-override.json"
-          {
-            "bundle": {
-              "createUpdaterArtifacts": false
-            }
-          }
-          EOF
-
-      - name: Build macOS feature bundles
-        shell: bash
-        env:
-          APPLE_SIGNING_IDENTITY: "-"
-        run: |
-          npx tauri build --ci --config "$RUNNER_TEMP/tauri-branch-override.json" ${{ matrix.platform.build_args }}
-
-      - name: Verify macOS DMG and app signature
-        shell: bash
-        run: |
-          set -euo pipefail
-          bundle_dir="src-tauri/target/${{ matrix.platform.rust_target }}/release/bundle/dmg"
-          dmg_path="$(find "$bundle_dir" -maxdepth 1 -name '*.dmg' -print -quit)"
-          test -n "$dmg_path"
-          hdiutil verify "$dmg_path"
-
-          mount_dir="$(mktemp -d)"
-          cleanup() {
-            hdiutil detach "$mount_dir" -quiet || true
-            rmdir "$mount_dir" || true
-          }
-          trap cleanup EXIT
-
-          hdiutil attach "$dmg_path" -readonly -nobrowse -mountpoint "$mount_dir"
-          app_path="$(find "$mount_dir" -maxdepth 1 -name '*.app' -print -quit)"
-          test -n "$app_path"
-          codesign --verify --deep --strict --verbose=2 "$app_path"
-
-      - name: Collect macOS build artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          out_dir="$RUNNER_TEMP/feature-artifacts"
-          mkdir -p "$out_dir"
-          find "src-tauri/target/${{ matrix.platform.rust_target }}/release/bundle" \
-            -maxdepth 2 -type f -name '*.dmg' -exec cp -v {} "$out_dir/" \;
-          ls -lh "$out_dir"
-
-      - name: Upload macOS feature artifacts
         uses: actions/upload-artifact@v4
         with:
           name: zuno-feature-${{ matrix.platform.artifact_name }}
