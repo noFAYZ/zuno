@@ -1,5 +1,8 @@
 import { clampSeekTarget } from "../../../player/PlayerController";
 
+/** Stop 1s short of EOF on UI scrubs so dragging to 100% does not immediately end playback. */
+export const SEEKBAR_EOF_MARGIN_SEC = 1;
+
 export interface PendingSeek {
   trackId: string;
   target: number;
@@ -35,7 +38,7 @@ export function pointerXToSeekTime(
   }
 
   const ratio = clamp((clientX - rectLeft) / rectWidth, 0, 1);
-  return clampSeekTarget(ratio * duration, duration);
+  return clampSeekTarget(ratio * duration, duration, SEEKBAR_EOF_MARGIN_SEC);
 }
 
 export function timeToProgressPercent(time: number, duration: number): number {

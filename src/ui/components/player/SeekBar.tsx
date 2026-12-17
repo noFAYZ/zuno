@@ -12,6 +12,7 @@ import { useReduceMotion } from "../../settings/renderEffects";
 import {
   computeSeekTooltipPlacement,
   pointerXToSeekTime,
+  SEEKBAR_EOF_MARGIN_SEC,
   shouldHoldPendingSeek,
   timeToProgressPercent,
   type PendingSeek,
@@ -141,7 +142,7 @@ export function SeekBar() {
   }, []);
 
   const commitSeek = useCallback((targetTrackId: string, target: number) => {
-    const clamped = clampSeekTarget(target, durationRef.current);
+    const clamped = clampSeekTarget(target, durationRef.current, SEEKBAR_EOF_MARGIN_SEC);
     pendingSeekRef.current = {
       trackId: targetTrackId,
       target: clamped,
@@ -217,6 +218,13 @@ export function SeekBar() {
     setMeasuredDuration(playerController.getDuration());
     setDisplayedTime(playerController.getCurrentTime());
   }, [hideTooltip, setDisplayedTime, setMeasuredDuration, trackId]);
+
+  useEffect(() => {
+    if (state.status === "error") {
+      pendingSeekRef.current = null;
+      setDisplayedTime(playerController.getCurrentTime());
+    }
+  }, [setDisplayedTime, state.status]);
 
   useEffect(() => {
     if (isDisabled) {
@@ -420,7 +428,7 @@ export function SeekBar() {
 
     event.preventDefault();
     event.stopPropagation();
-    const clamped = clampSeekTarget(next, max);
+    const clamped = clampSeekTarget(next, max, SEEKBAR_EOF_MARGIN_SEC);
     keyboardSeekRef.current = { trackId: activeTrackId, target: clamped };
     setDisplayedTime(clamped);
     showTooltipAtTime(clamped);

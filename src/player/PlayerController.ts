@@ -112,19 +112,19 @@ export interface SeekRequestEvent {
   targetSec: number;
 }
 type SeekListener = (event: SeekRequestEvent) => void;
-const SEEK_EOF_MARGIN_SEC = 1;
 const DISCORD_ASSET_URL_LIMIT = 256;
 /** How long the sleep timer spends fading out before it pauses. */
 const SLEEP_FADE_MS = 20_000;
 
 /**
- * Clamps a seek target to valid bounds, stopping 1 second short of EOF on normal tracks so
- * scrubbing to the end does not immediately terminate playback.
+ * Clamps a seek target to `[0, duration]` (or `duration - eofMarginSec` when an explicit
+ * UI margin is requested so scrubbing to the right edge does not immediately end playback).
  */
-export function clampSeekTarget(time: number, duration: number): number {
+export function clampSeekTarget(time: number, duration: number, eofMarginSec = 0): number {
   if (!Number.isFinite(time)) return 0;
   if (!Number.isFinite(duration) || duration <= 0) return Math.max(0, time);
-  const maxSeek = duration > SEEK_EOF_MARGIN_SEC ? duration - SEEK_EOF_MARGIN_SEC : duration;
+  const margin = Number.isFinite(eofMarginSec) && eofMarginSec > 0 ? eofMarginSec : 0;
+  const maxSeek = duration > margin ? duration - margin : duration;
   return Math.min(maxSeek, Math.max(0, time));
 }
 
@@ -1922,6 +1922,9 @@ export class PlayerController {
       try {
         await this.ensureTrackLoaded(currentTrack);
       } catch (error) {
+        if (this.state.currentTrack?.id === currentTrack.id && this.loadedTrackId !== currentTrack.id) {
+          this.pendingSeekTime = null;
+        }
         this.setError(error);
       }
       this.emit();
