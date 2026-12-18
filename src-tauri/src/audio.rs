@@ -1765,7 +1765,9 @@ mod tests {
 
     impl<'a> TempoGuard<'a> {
         fn lock(tempo: f32) -> Self {
-            let lock = TEST_TEMPO_GUARD.lock().unwrap();
+            // Recover from a prior test panic so one failure doesn't poison unrelated tests;
+            // `Drop` resets `TEMPO` to 1.0 even while unwinding.
+            let lock = TEST_TEMPO_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             TEMPO.store(tempo.to_bits(), Ordering::Relaxed);
             Self { _lock: lock }
         }
@@ -1872,6 +1874,21 @@ mod tests {
             im -= s as f64 * phase.sin();
         }
         (re * re + im * im) / (samples.len() as f64 * samples.len() as f64)
+    }
+
+    /// Averages `tone_power` over fixed-size windows so phase-randomized stretches still measure local tone energy.
+    fn windowed_tone_power(samples: &[f32], freq_hz: f64, window_len: usize) -> f64 {
+        let mut total = 0.0_f64;
+        let mut count = 0usize;
+        for chunk in samples.chunks_exact(window_len) {
+            total += tone_power(chunk, freq_hz);
+            count += 1;
+        }
+        if count == 0 {
+            tone_power(samples, freq_hz)
+        } else {
+            total / count as f64
+        }
     }
 
     // One test, since `TEMPO` is process-wide and tests run in parallel.
@@ -2180,15 +2197,16 @@ mod tests {
         );
 
         // `Speed(2.0)` keeps raw sample values in `Iterator::next` and doubles `sample_rate()`,
-        // so `speed_wrapped` still yields 660 Hz samples (with randomized phase beyond 2x stretch)
-        // and zero 330 Hz samples.
+        // so `speed_wrapped` still yields 660 Hz samples (with randomized phase across STFT hops
+        // beyond 2x stretch) and zero 330 Hz samples. Measure short-window power (~43 ms) so
+        // cross-hop phase randomization does not cancel a 0.5 s coherent DFT.
         assert_eq!(speed_wrapped.sample_rate().get(), 96_000);
         let post_seek: Vec<f32> = speed_wrapped.take(48_000).collect();
         let left_post: Vec<f32> = post_seek.iter().step_by(2).copied().collect();
-        let p_660 = tone_power(&left_post, 660.0);
-        let p_330 = tone_power(&left_post, 330.0);
+        let p_660 = windowed_tone_power(&left_post, 660.0, 2_048);
+        let p_330 = windowed_tone_power(&left_post, 330.0, 2_048);
         assert!(
-            p_660 > 0.001 && p_660 > p_330 * 10.0,
+            p_660 > 0.002 && p_660 > p_330 * 10.0,
             "post-seek audio at 0.125x tempo must play 660 Hz region (p660={p_660:.5}, p330={p_330:.5})",
         );
     }
