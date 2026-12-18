@@ -106,9 +106,27 @@ export interface PlayerSession {
 }
 
 type Listener = () => void;
+/** Emitted when a seek target is requested or staged on the engine (not decoder-confirmed). */
+export interface SeekRequestEvent {
+  trackId: string;
+  targetSec: number;
+}
+type SeekListener = (event: SeekRequestEvent) => void;
 const DISCORD_ASSET_URL_LIMIT = 256;
 /** How long the sleep timer spends fading out before it pauses. */
 const SLEEP_FADE_MS = 20_000;
+
+/**
+ * Clamps a seek target to `[0, duration]` (or `duration - eofMarginSec` when an explicit
+ * UI margin is requested so scrubbing to the right edge does not immediately end playback).
+ */
+export function clampSeekTarget(time: number, duration: number, eofMarginSec = 0): number {
+  if (!Number.isFinite(time)) return 0;
+  if (!Number.isFinite(duration) || duration <= 0) return Math.max(0, time);
+  const margin = Number.isFinite(eofMarginSec) && eofMarginSec > 0 ? eofMarginSec : 0;
+  const maxSeek = duration > margin ? duration - margin : duration;
+  return Math.min(maxSeek, Math.max(0, time));
+}
 
 /** A session saved before shuffle split out stored it as the order mode. */
 function wasLegacyShuffleMode(mode: unknown): boolean {
@@ -177,6 +195,7 @@ export class PlayerController {
   private readonly audioEngine = new AudioEngine();
   private readonly queue = new Queue();
   private readonly listeners = new Set<Listener>();
+  private readonly seekListeners = new Set<SeekListener>();
   private readonly recommendationHistory = new Map<string, string[]>();
   private loadedTrackId: string | null = null;
   private isTabActive = false;
@@ -188,6 +207,7 @@ export class PlayerController {
   /** The track whose Rust stream ended early even after a fresh URL; it plays on the IFrame deck. */
   private streamDiedTrackId: string | null = null;
   private pendingSeekTime: number | null = null;
+  private seekGeneration = 0;
   private radioQueueRequestId = 0;
   /*
    * "End queue on this song": the queue entry after which playback stops.
@@ -247,6 +267,11 @@ export class PlayerController {
     return () => this.listeners.delete(listener);
   }
 
+  onSeek(listener: SeekListener): () => void {
+    this.seekListeners.add(listener);
+    return () => this.seekListeners.delete(listener);
+  }
+
   getState(): PlayerState {
     return this.state;
   }
@@ -304,6 +329,7 @@ export class PlayerController {
     );
     this.stopAfterTrack = null;
     this.autoplayEnabled = session.autoplayEnabled;
+    this.seekGeneration += 1;
     this.pendingSeekTime = Math.max(0, session.positionSec);
     this.audioEngine.setVolume(session.volume);
     this.audioEngine.setMuted(session.muted);
@@ -371,6 +397,7 @@ export class PlayerController {
 
   async loadTrack(track: Track): Promise<void> {
     logInternalInfo("PlayerController.loadTrack start", { trackId: track.id });
+    this.seekGeneration += 1;
     this.pendingSeekTime = null;
     this.setState({ status: "loading", error: null });
     try {
@@ -417,6 +444,7 @@ export class PlayerController {
     // an ordinary skip.
     const hadLoadedTrack = this.loadedTrackId !== null;
     this.loadedTrackId = null;
+    this.seekGeneration += 1;
     this.pendingSeekTime = null;
     try {
       if (playbackQueue?.length) {
@@ -444,12 +472,12 @@ export class PlayerController {
       const knownTrack = queuedTrack ?? getOfflineTrack(videoId);
       const mergeWithQueued = (fetched: Track): Track => (queuedTrack
         ? {
-            ...fetched,
-            ...queuedTrack,
-            durationSec: fetched.durationSec ?? queuedTrack.durationSec,
-            artworkUrl: queuedTrack.artworkUrl ?? fetched.artworkUrl,
-            artists: queuedTrack.artists ?? fetched.artists,
-          }
+          ...fetched,
+          ...queuedTrack,
+          durationSec: fetched.durationSec ?? queuedTrack.durationSec,
+          artworkUrl: queuedTrack.artworkUrl ?? fetched.artworkUrl,
+          artists: queuedTrack.artists ?? fetched.artists,
+        }
         : fetched);
 
       /*
@@ -1306,7 +1334,7 @@ export class PlayerController {
       trackId: track.id,
       loadedTrackId: this.loadedTrackId,
     });
-    
+
     if (this.loadedTrackId === track.id) {
       logInternalDebug("PlayerController.ensureTrackLoaded already loaded", {
         trackId: track.id,
@@ -1333,7 +1361,7 @@ export class PlayerController {
         if (isStale()) return;
         if (swapped) {
           this.loadedTrackId = track.id;
-          this.pendingSeekTime = null;
+          this.applyPendingSeek(track.id);
           // The deck already holds these bytes, so the slot is stale rather than useful.
           this.claimWarmedStream(track.id);
           logInternalInfo("PlayerController.ensureTrackLoaded preloaded deck", {
@@ -1379,10 +1407,7 @@ export class PlayerController {
         );
         if (isStale()) return;
         this.loadedTrackId = track.id;
-        if (this.pendingSeekTime !== null) {
-          this.audioEngine.seekTo(this.pendingSeekTime);
-          this.pendingSeekTime = null;
-        }
+        this.applyPendingSeek(track.id);
         logInternalInfo("PlayerController.ensureTrackLoaded local success", {
           trackId: track.id,
           durationMs: Math.round(performance.now() - startedAt),
@@ -1504,10 +1529,7 @@ export class PlayerController {
 
       if (isStale()) return;
       this.loadedTrackId = track.id;
-      if (this.pendingSeekTime !== null) {
-        this.audioEngine.seekTo(this.pendingSeekTime);
-        this.pendingSeekTime = null;
-      }
+      this.applyPendingSeek(track.id);
       logInternalInfo("PlayerController.ensureTrackLoaded success", {
         trackId: track.id,
         durationMs: Math.round(performance.now() - startedAt),
@@ -1869,22 +1891,65 @@ export class PlayerController {
     }, this.state.status);
   }
 
-  async seekTo(time: number): Promise<void> {
-    const seekTime = Math.max(0, time);
-    logInternalInfo("PlayerController.seekTo", { time: seekTime, loadedTrackId: this.loadedTrackId, currentTrackId: this.state.currentTrack?.id });
+  private emitSeek(trackId: string, targetSec: number): void {
+    const event: SeekRequestEvent = { trackId, targetSec };
+    for (const listener of this.seekListeners) {
+      listener(event);
+    }
+  }
 
+  private async seekLoadedTrack(trackId: string, targetSec: number): Promise<void> {
+    const seekId = ++this.seekGeneration;
+    try {
+      await this.audioEngine.seekTo(targetSec);
+      if (this.seekGeneration !== seekId || this.state.currentTrack?.id !== trackId) {
+        return;
+      }
+      this.emitSeek(trackId, targetSec);
+    } catch {
+      if (this.seekGeneration !== seekId || this.state.currentTrack?.id !== trackId) {
+        return;
+      }
+      this.emitSeek(trackId, this.getCurrentTime());
+    }
+    this.emit();
+  }
+
+  private applyPendingSeek(trackId: string): void {
+    if (this.pendingSeekTime === null) return;
+    const duration = this.audioEngine.getDuration() || this.state.currentTrack?.durationSec || 0;
+    const targetSec = clampSeekTarget(this.pendingSeekTime, duration);
+    this.pendingSeekTime = null;
+    void this.seekLoadedTrack(trackId, targetSec);
+  }
+
+  async seekTo(time: number): Promise<void> {
+    if (!Number.isFinite(time)) return;
     const currentTrack = this.state.currentTrack;
     if (!currentTrack) {
       logInternalWarn("PlayerController.seekTo no current track");
       return;
     }
 
+    const duration = this.getDuration();
+    const seekTime = clampSeekTarget(time, duration);
+    logInternalInfo("PlayerController.seekTo", { time: seekTime, loadedTrackId: this.loadedTrackId, currentTrackId: currentTrack.id });
+
     if (this.loadedTrackId !== currentTrack.id) {
       logInternalInfo("PlayerController.seekTo track not loaded, loading...", { trackId: currentTrack.id });
+      const seekId = ++this.seekGeneration;
       this.pendingSeekTime = seekTime;
+      this.emitSeek(currentTrack.id, seekTime);
       try {
         await this.ensureTrackLoaded(currentTrack);
       } catch (error) {
+        if (
+          this.seekGeneration === seekId
+          && this.state.currentTrack?.id === currentTrack.id
+          && this.loadedTrackId !== currentTrack.id
+        ) {
+          this.pendingSeekTime = null;
+        }
         this.setError(error);
       }
       this.emit();
@@ -1892,8 +1957,7 @@ export class PlayerController {
     }
 
     logInternalInfo("PlayerController.seekTo track already loaded, seeking...");
-    this.audioEngine.seekTo(seekTime);
-    this.emit();
+    await this.seekLoadedTrack(currentTrack.id, seekTime);
   }
 
   /**
@@ -2013,6 +2077,7 @@ export class PlayerController {
     // to happen here — see `abandonActiveLoad`.
     this.audioEngine.abandonActiveLoad();
     this.loadedTrackId = null;
+    this.seekGeneration += 1;
     this.pendingSeekTime = null;
   }
 
@@ -2050,9 +2115,15 @@ export class PlayerController {
     this.audioEngine.setOnEnded(null);
     this.audioEngine.dispose();
     this.listeners.clear();
+    this.seekListeners.clear();
   }
 
   getCurrentTime(): number {
+    const currentTrack = this.state.currentTrack;
+    if (!currentTrack) return 0;
+    if (this.loadedTrackId !== currentTrack.id) {
+      return this.pendingSeekTime ?? 0;
+    }
     return this.audioEngine.getCurrentTime();
   }
 
@@ -2061,7 +2132,15 @@ export class PlayerController {
   }
 
   getDuration(): number {
-    return this.audioEngine.getDuration();
+    const currentTrack = this.state.currentTrack;
+    if (!currentTrack) return 0;
+    if (this.loadedTrackId !== currentTrack.id) {
+      return currentTrack.durationSec ?? 0;
+    }
+    const engineDuration = this.audioEngine.getDuration();
+    return (Number.isFinite(engineDuration) && engineDuration > 0 ? engineDuration : 0)
+      || currentTrack.durationSec
+      || 0;
   }
 
   getVolume(): number {

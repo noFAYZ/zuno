@@ -1,7 +1,12 @@
 import { useCallback, useRef, useSyncExternalStore } from "react";
 import { YouTubeMusicDataSource } from "../datasource/youtube/YouTubeMusicDataSource";
 import { LibraryController, type LibraryState } from "./LibraryController";
-import { PlayerController, type PlayerSession, type PlayerState } from "./PlayerController";
+import {
+  PlayerController,
+  type PlayerSession,
+  type PlayerState,
+  type SeekRequestEvent,
+} from "./PlayerController";
 import { SearchController } from "./SearchController";
 import { TabManager } from "./TabManager";
 import { loadAppSession } from "./appSession";
@@ -61,6 +66,7 @@ type PlayerControllerMethod =
   | "playNext"
   | "skipToNext"
   | "seekTo"
+  | "onSeek"
   | "setVolume"
   | "skipToPrevious"
   | "getCurrentTime"
@@ -118,6 +124,7 @@ class ActivePlayerController implements PlayerControllerActions {
     tabManager.getActivePlayer().playNext(track);
   skipToNext = () => tabManager.getActivePlayer().skipToNext();
   seekTo = (time: number) => tabManager.getActivePlayer().seekTo(time);
+  onSeek = (listener: (event: SeekRequestEvent) => void) => tabManager.onSeek(listener);
   /*
    * No logging here either — see AudioEngine.setVolume. This ran two full log writes per
    * pointer move of the slider, each one reading the player state twice to build its payload.
@@ -198,6 +205,7 @@ const getPlayerState = () => tabManager.getActiveState();
 const getPlayerSession = () => tabManager.getActiveSession();
 const getLibraryState = () => libraryController.getState();
 
+export { clampSeekTarget, type SeekRequestEvent } from "./PlayerController";
 /** Re-exported so selector call sites need one import, not two. */
 export { shallowEqual } from "../internal/shallowEqual";
 
