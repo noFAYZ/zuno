@@ -32,7 +32,21 @@ let durationSec = 0;
 let positionTrackId: string | null = null;
 /** When `positionSec` last arrived from Rust; -Infinity freezes it (paused, seeked, stopped). */
 let positionAt = -Infinity;
+let confirmedPositionSec = 0;
+let confirmedPositionAt = -Infinity;
 let rate = 1;
+let clockGeneration = 0;
+let sessionGeneration = 0;
+let seekInFlight = false;
+type SeekWaiter = { resolve: () => void; reject: (error: unknown) => void };
+type PendingSeek = {
+  targetSec: number;
+  gen: number;
+  sessionGen: number;
+  invokeSeek: (positionSec: number) => Promise<unknown>;
+  waiters: SeekWaiter[];
+};
+let pendingSeek: PendingSeek | null = null;
 let endedListener: (() => void) | null = null;
 const positionListeners = new Set<() => void>();
 let unlisten: Promise<UnlistenFn[]> | null = null;
@@ -46,22 +60,76 @@ let unlisten: Promise<UnlistenFn[]> | null = null;
  * end. Which engine owns `ended` is decided by `setEndedListener`, and only the playback owner
  * ever sets it.
  */
+function cancelPendingSeek(reason: string): void {
+  if (!pendingSeek) return;
+  const queued = pendingSeek;
+  pendingSeek = null;
+  const error = new Error(reason);
+  for (const waiter of queued.waiters) {
+    waiter.reject(error);
+  }
+}
+
+async function runSeekLoop(initial: PendingSeek): Promise<void> {
+  seekInFlight = true;
+  let current: PendingSeek | null = initial;
+  try {
+    while (current) {
+      const entry = current;
+      current = null;
+      try {
+        await entry.invokeSeek(entry.targetSec);
+        if (sessionGeneration === entry.sessionGen) {
+          confirmedPositionSec = entry.targetSec;
+          confirmedPositionAt = -Infinity;
+        }
+        for (const waiter of entry.waiters) {
+          waiter.resolve();
+        }
+      } catch (error) {
+        // Only roll back if no newer seek, position tick, load, pause, or stop superseded us.
+        if (clockGeneration === entry.gen) {
+          positionSec = confirmedPositionSec;
+          positionAt = confirmedPositionAt;
+        }
+        for (const waiter of entry.waiters) {
+          waiter.reject(error);
+        }
+      }
+      if (pendingSeek) {
+        current = pendingSeek;
+        pendingSeek = null;
+      }
+    }
+  } finally {
+    seekInFlight = false;
+  }
+}
+
 function ensureListening(): Promise<UnlistenFn[]> {
   if (!unlisten) {
     unlisten = Promise.all([
       listen<PositionEvent>("native-audio-position", (event) => {
+        clockGeneration += 1;
         positionTrackId = event.payload.trackId;
         positionSec = event.payload.positionSec;
         durationSec = event.payload.durationSec;
         positionAt = performance.now();
+        confirmedPositionSec = positionSec;
+        confirmedPositionAt = positionAt;
         for (const listener of positionListeners) listener();
       }),
       listen<EndedEvent>("native-audio-ended", () => {
         // Zeroed after, not before: the listener needs the final position to tell a track that
         // finished from a stream that died.
         endedListener?.();
+        clockGeneration += 1;
+        sessionGeneration += 1;
+        cancelPendingSeek("seek cancelled on track end");
         positionSec = 0;
         positionAt = -Infinity;
+        confirmedPositionSec = 0;
+        confirmedPositionAt = -Infinity;
         positionTrackId = null;
       }),
     ]);
@@ -94,9 +162,14 @@ export async function load(
     loudnessDb: getLoudness(trackId) ?? null,
   });
   if (!standby) {
+    clockGeneration += 1;
+    sessionGeneration += 1;
+    cancelPendingSeek("seek cancelled on track load");
     positionTrackId = trackId;
     positionSec = 0;
     positionAt = -Infinity;
+    confirmedPositionSec = 0;
+    confirmedPositionAt = -Infinity;
     durationSec = duration;
   }
   return duration;
@@ -107,24 +180,62 @@ export function play(): Promise<void> {
 }
 
 export function pause(): Promise<void> {
-  positionSec = getCurrentTime();
+  const pausedAt = getCurrentTime();
+  clockGeneration += 1;
+  positionSec = pausedAt;
   positionAt = -Infinity;
+  confirmedPositionSec = pausedAt;
+  confirmedPositionAt = -Infinity;
   return invoke("native_audio_pause");
 }
 
 export async function stop(): Promise<void> {
+  clockGeneration += 1;
+  sessionGeneration += 1;
+  cancelPendingSeek("seek cancelled on stop");
   positionSec = 0;
   positionAt = -Infinity;
+  confirmedPositionSec = 0;
+  confirmedPositionAt = -Infinity;
   durationSec = 0;
   positionTrackId = null;
   await invoke("native_audio_stop");
 }
 
-export async function seek(seconds: number): Promise<void> {
+export function seek(
+  seconds: number,
+  invokeSeek: (positionSec: number) => Promise<unknown> = (positionSec) =>
+    invoke("native_audio_seek", { positionSec }),
+): Promise<void> {
+  const targetSec = Math.max(0, seconds);
+  const myGen = ++clockGeneration;
+  const mySessionGen = sessionGeneration;
   // Written through so the bar does not snap back before Rust's next event confirms the move.
-  positionSec = Math.max(0, seconds);
+  positionSec = targetSec;
   positionAt = -Infinity;
-  await invoke("native_audio_seek", { positionSec: positionSec });
+
+  return new Promise<void>((resolve, reject) => {
+    const entry: PendingSeek = {
+      targetSec,
+      gen: myGen,
+      sessionGen: mySessionGen,
+      invokeSeek,
+      waiters: [{ resolve, reject }],
+    };
+
+    if (!seekInFlight) {
+      void runSeekLoop(entry);
+      return;
+    }
+
+    // Coalesce queued seeks so only the latest target reaches Rust after the in-flight seek finishes.
+    if (pendingSeek) {
+      for (const waiter of pendingSeek.waiters) {
+        waiter.resolve();
+      }
+    }
+    pendingSeek = entry;
+  });
 }
 
 export function setVolume(volume: number, muted: boolean): Promise<void> {
@@ -222,9 +333,14 @@ export function getPositionTrackId(): string | null {
 
 /** Records the deck swap on this side, since `transition` produces no load event. */
 export function adoptTransitioned(trackId: string, duration: number): void {
+  clockGeneration += 1;
+  sessionGeneration += 1;
+  cancelPendingSeek("seek cancelled on track transition");
   positionTrackId = trackId;
   positionSec = 0;
   positionAt = -Infinity;
+  confirmedPositionSec = 0;
+  confirmedPositionAt = -Infinity;
   durationSec = duration;
 }
 

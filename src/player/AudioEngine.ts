@@ -672,12 +672,15 @@ export class AudioEngine {
     logInternalInfo("AudioEngine.releaseIframePlayer", {});
   }
 
-  seekTo(seconds: number): void {
+  async seekTo(seconds: number): Promise<void> {
     if (!Number.isFinite(seconds)) return;
     if (this.rustTrackId) {
-      void rustAudio.seek(Math.max(0, seconds)).catch((error: unknown) => {
+      try {
+        await rustAudio.seek(Math.max(0, seconds));
+      } catch (error: unknown) {
         rustAudio.warn("AudioEngine rust seek failed", error);
-      });
+        throw error;
+      }
       return;
     }
     if (this.audio) {
