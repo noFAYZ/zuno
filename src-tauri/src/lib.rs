@@ -1752,7 +1752,7 @@ fn save_youtube_music_cookie(app: &tauri::AppHandle, cookie: &str) -> Result<(),
             message: format!("OS RNG unavailable: {error}"),
         })?;
     let encrypted = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), cookie.as_bytes())
+        .encrypt(&Nonce::from(nonce_bytes), cookie.as_bytes())
         .map_err(|error| CommandError {
             message: format!("session encryption failed: {error}"),
         })?;
@@ -1996,7 +1996,13 @@ fn load_encrypted_youtube_music_cookie(
             return discard_orphaned_session(format!("session decryption setup failed: {error}"))
         }
     };
-    let decrypted = match cipher.decrypt(Nonce::from_slice(&contents[..12]), &contents[12..]) {
+    let nonce = match <&Nonce<_>>::try_from(&contents[..12]) {
+        Ok(nonce) => nonce,
+        Err(error) => {
+            return discard_orphaned_session(format!("encrypted session nonce is invalid: {error}"))
+        }
+    };
+    let decrypted = match cipher.decrypt(nonce, &contents[12..]) {
         Ok(decrypted) => decrypted,
         Err(error) => {
             return discard_orphaned_session(format!("session decryption failed: {error}"))
@@ -2402,7 +2408,7 @@ fn build_login_window(
     let page_builder = page_builder
         .user_agent(MACOS_LOGIN_USER_AGENT)
         // macOS 14+ only; older versions fall back to the shared store, as they did before.
-        .data_store_identifier(login_partition_store_id(slot_id));
+        .profile_identifier(login_partition_store_id(slot_id));
 
     let page = window
         .add_child(
