@@ -335,6 +335,19 @@ impl Source for OpusSource {
     }
 
     fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
+        if self
+            .total_duration
+            .is_some_and(|total| !position.is_zero() && position >= total)
+        {
+            // Seeking to or past the declared end saturates at EOF so playback ends cleanly
+            // instead of replaying the final page or failing on container rounding.
+            self.pending.clear();
+            self.exhausted = true;
+            self.skip_samples = 0;
+            let _ = self.decoder.reset_state();
+            return Ok(());
+        }
+
         let time = Time::try_from_secs_f64(position.as_secs_f64()).ok_or(
             rodio::source::SeekError::NotSupported { underlying_source: "OpusSource" },
         )?;
@@ -348,7 +361,9 @@ impl Source for OpusSource {
             )
             .map_err(|error| {
                 eprintln!("[internal][tauri][warn] opus seek failed: {error}");
-                rodio::source::SeekError::NotSupported { underlying_source: "OpusSource" }
+                rodio::source::SeekError::NotSupported {
+                    underlying_source: "OpusSource",
+                }
             })?;
 
         // Discard buffered audio and reset decoder history so playback resumes cleanly.
@@ -485,5 +500,80 @@ mod tests {
         let mkv_tb = TimeBase::try_new(1, 1_000);
         assert_eq!(trim_to_samples(mkv_tb, SymphoniaDuration::new(10), 2), 960);
         assert_eq!(trim_to_samples(None, SymphoniaDuration::new(312), 2), 0);
+    }
+
+    fn ogg_crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0;
+        for &byte in bytes {
+            crc ^= (byte as u32) << 24;
+            for _ in 0..8 {
+                if (crc & 0x8000_0000) != 0 {
+                    crc = (crc << 1) ^ 0x04c1_1db7;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    fn build_ogg_page(header_type: u8, granule_pos: u64, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let mut page = Vec::with_capacity(28 + payload.len());
+        page.extend_from_slice(b"OggS");
+        page.push(0); // stream_structure_version
+        page.push(header_type);
+        page.extend_from_slice(&granule_pos.to_le_bytes());
+        page.extend_from_slice(&1_u32.to_le_bytes()); // serial
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&0_u32.to_le_bytes()); // CRC placeholder
+        page.push(1); // page_segments
+        page.push(payload.len() as u8);
+        page.extend_from_slice(payload);
+        let crc = ogg_crc32(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    #[test]
+    fn seeking_at_or_past_duration_saturates_to_eof() {
+        use rodio::Source;
+        use std::time::Duration;
+
+        let mut opus_head = Vec::with_capacity(19);
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1); // version
+        opus_head.push(2); // channels
+        opus_head.extend_from_slice(&0_u16.to_le_bytes()); // pre_skip
+        opus_head.extend_from_slice(&48_000_u32.to_le_bytes()); // input sample rate
+        opus_head.extend_from_slice(&0_i16.to_le_bytes()); // output gain
+        opus_head.push(0); // channel mapping family
+
+        let mut opus_tags = Vec::with_capacity(16);
+        opus_tags.extend_from_slice(b"OpusTags");
+        opus_tags.extend_from_slice(&0_u32.to_le_bytes());
+        opus_tags.extend_from_slice(&0_u32.to_le_bytes());
+
+        // Single 20 ms stereo Opus packet (960 samples at 48 kHz).
+        let opus_packet = [0xFC, 0xFF, 0xFE];
+        let mut ogg = Vec::new();
+        ogg.extend_from_slice(&build_ogg_page(0x02, 0, 0, &opus_head));
+        ogg.extend_from_slice(&build_ogg_page(0x00, 0, 1, &opus_tags));
+        ogg.extend_from_slice(&build_ogg_page(0x04, 960, 2, &opus_packet));
+
+        let mut source = super::OpusSource::new(Box::new(std::io::Cursor::new(ogg)), "audio/ogg")
+            .expect("valid minimal Ogg Opus stream");
+        let total = source.total_duration().expect("ogg duration");
+
+        // Seeking to and past the declared duration saturates to EOF without returning an error.
+        source.try_seek(total).expect("seek to exact duration saturates");
+        assert!(source.next().is_none());
+        source
+            .try_seek(total + Duration::from_secs(5))
+            .expect("seek past duration saturates");
+        assert!(source.next().is_none());
+
+        // Seeking back to 0 must still recover playback.
+        source.try_seek(Duration::ZERO).expect("seek back to start");
+        assert!(source.next().is_some());
     }
 }

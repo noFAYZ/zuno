@@ -128,13 +128,26 @@ type Clock = Arc<AtomicU64>;
 
 /// Frames processed per block (about 21 ms at 48 kHz).
 const STRETCH_CHUNK_FRAMES: usize = 1_024;
+/// Minimum tempo ratio reachable by combining min speed (0.25x) with max pitch (2.0x).
+const MIN_TEMPO: f32 = 0.125;
+/// Maximum tempo ratio reachable by combining max speed (4.0x) with min pitch (0.5x).
+const MAX_TEMPO: f32 = 8.0;
 
 fn sanitize_tempo(tempo: f32) -> f32 {
     if !tempo.is_finite() || tempo <= 0.0 {
         1.0
     } else {
-        tempo.clamp(0.25, 8.0)
+        tempo.clamp(MIN_TEMPO, MAX_TEMPO)
     }
+}
+
+/// Clamps `speed` and `pitch` and computes the compensating `Stretch` tempo.
+fn rate_components(speed: f32, pitch: f32) -> (f32, f32, f32) {
+    let clamped_speed = if speed.is_finite() { speed.clamp(0.25, 4.0) } else { 1.0 };
+    let clamped_pitch = if pitch.is_finite() { pitch.clamp(0.5, 2.0) } else { 1.0 };
+    // Pitch resamples, which changes tempo too; the stretch makes up the rest.
+    let tempo = sanitize_tempo(clamped_speed / clamped_pitch);
+    (clamped_speed, clamped_pitch, tempo)
 }
 
 /// Makes `AudioStretch` safe to move between threads while its custom map is unused.
@@ -768,7 +781,10 @@ pub(crate) enum Command {
     Play(Sender<Result<(), String>>),
     Pause,
     Stop,
-    Seek(f64),
+    Seek {
+        seconds: f64,
+        reply: Sender<Result<(), String>>,
+    },
     Volume {
         volume: f32,
         muted: bool,
@@ -1417,12 +1433,18 @@ impl Engine {
                 }
                 self.playing = false;
             }
-            Command::Seek(seconds) => {
-                // The speed and stretch adapters each scale it back up on the way down.
-                let target = Duration::from_secs_f64(seconds.max(0.0) / self.speed as f64);
-                if let Err(error) = self.decks[self.active].sink.try_seek(target) {
-                    eprintln!("[internal][tauri][warn] native audio seek failed: {error}");
-                }
+            Command::Seek { seconds, reply } => {
+                let result = if !seconds.is_finite() {
+                    Err("seek position is not finite".to_string())
+                } else {
+                    // The speed and stretch adapters each scale it back up on the way down (`pitch * (speed / pitch) = speed`).
+                    let target = Duration::from_secs_f64(seconds.max(0.0) / self.speed as f64);
+                    self.decks[self.active].sink.try_seek(target).map_err(|error| {
+                        eprintln!("[internal][tauri][warn] native audio seek failed: {error}");
+                        error.to_string()
+                    })
+                };
+                let _ = reply.send(result);
             }
             Command::Volume { volume, muted } => {
                 self.volume = volume.clamp(0.0, 1.0);
@@ -1433,10 +1455,9 @@ impl Engine {
                 }
             }
             Command::Rate { speed, pitch } => {
-                self.speed = speed.clamp(0.25, 4.0);
-                self.pitch = pitch.clamp(0.5, 2.0);
-                // Pitch resamples, which changes tempo too; the stretch makes up the rest.
-                let tempo = (self.speed / self.pitch).clamp(0.25, 8.0);
+                let (clamped_speed, clamped_pitch, tempo) = rate_components(speed, pitch);
+                self.speed = clamped_speed;
+                self.pitch = clamped_pitch;
                 TEMPO.store(tempo.to_bits(), Ordering::Relaxed);
                 for deck in &self.decks {
                     deck.sink.set_speed(self.pitch);
@@ -2128,5 +2149,47 @@ mod tests {
         let mixed = mixed_at_double_speed(true);
         // 1x until the first span ends, 2x after.
         assert!((48_000..52_000).contains(&mixed), "expected about 1 s of output, got {mixed}");
+    }
+
+    #[test]
+    fn extreme_low_speed_high_pitch_seek_lands_on_exact_song_time() {
+        let (speed, pitch, tempo) = rate_components(0.25, 2.0);
+        assert_eq!(speed, 0.25);
+        assert_eq!(pitch, 2.0);
+        assert_eq!(tempo, 0.125);
+
+        let _guard = TempoGuard::lock(tempo);
+        let total_frames = 48_000 * 4;
+        let clock = Clock::default();
+        let stretch = Stretch::new(
+            Box::new(StereoToneSource::new(total_frames, 330.0, 880.0).with_split(48_000 * 2, 660.0)),
+            clock.clone(),
+            96_000.0,
+        );
+        let mut speed_wrapped = stretch.speed(pitch);
+
+        let target_song_sec = 2.5_f64;
+        let player_target = Duration::from_secs_f64(target_song_sec / speed as f64);
+        speed_wrapped.try_seek(player_target).expect("seek through Speed + Stretch succeeds");
+
+        let after_seek_clock = clock.load(Ordering::Relaxed);
+        let expected_clock = (target_song_sec * 96_000.0).round() as u64;
+        assert!(
+            after_seek_clock.abs_diff(expected_clock) <= 4,
+            "clock must land on {expected_clock}, got {after_seek_clock}",
+        );
+
+        // `Speed(2.0)` keeps raw sample values in `Iterator::next` and doubles `sample_rate()`,
+        // so `speed_wrapped` still yields 660 Hz samples (with randomized phase beyond 2x stretch)
+        // and zero 330 Hz samples.
+        assert_eq!(speed_wrapped.sample_rate().get(), 96_000);
+        let post_seek: Vec<f32> = speed_wrapped.take(48_000).collect();
+        let left_post: Vec<f32> = post_seek.iter().step_by(2).copied().collect();
+        let p_660 = tone_power(&left_post, 660.0);
+        let p_330 = tone_power(&left_post, 330.0);
+        assert!(
+            p_660 > 0.001 && p_660 > p_330 * 10.0,
+            "post-seek audio at 0.125x tempo must play 660 Hz region (p660={p_660:.5}, p330={p_330:.5})",
+        );
     }
 }

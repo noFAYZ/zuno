@@ -4504,9 +4504,12 @@ fn native_audio_seek(
     state: tauri::State<'_, audio::NativeAudio>,
     position_sec: f64,
 ) -> Result<(), CommandError> {
-    state
-        .send(audio::Command::Seek(position_sec))
-        .map_err(cache_error)
+    audio::request(&state, |reply| audio::Command::Seek {
+        seconds: position_sec,
+        reply,
+    })
+    .map_err(cache_error)?
+    .map_err(cache_error)
 }
 
 #[tauri::command(async)]
